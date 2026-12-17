@@ -778,6 +778,9 @@ impl<T: 'static> EventLoop<T> {
         ) {
             // User is forcing a backend.
             (Some(backend), ..) => backend,
+            // WINIT_KMS=1: a DRM device's screen even with a window system around.
+            #[cfg(kms_platform)]
+            (None, ..) if env::var("WINIT_KMS").is_ok_and(|v| v == "1") => Backend::Kms,
             // Wayland is present.
             #[cfg(wayland_platform)]
             (None, true, _) => Backend::Wayland,
