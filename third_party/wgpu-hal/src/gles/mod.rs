@@ -92,6 +92,10 @@ pub use device::ImportTextureError;
 ///cbindgen:ignore
 #[cfg(all(not(webgl), any(not(windows), windows_angle)))]
 mod egl;
+// Horizon (R36H port): presentation straight to a KMS screen through GBM, for drivers with no
+// X11 or Wayland window system.
+#[cfg(all(not(webgl), target_os = "linux"))]
+mod gbm_kms;
 #[cfg(all(not(webgl), any(not(windows), windows_angle)))]
 pub use self::egl::{AdapterContext, AdapterContextLock, Instance, Surface};
 

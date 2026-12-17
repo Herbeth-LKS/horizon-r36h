@@ -101,6 +101,7 @@ fn choose_config(
     egl: &EglInstance,
     display: khronos_egl::Display,
     srgb_kind: SrgbFrameBufferKind,
+    gbm: bool,
 ) -> Result<(khronos_egl::Config, bool), crate::InstanceError> {
     //TODO: EGL_SLOW_CONFIG
     let tiers = [
@@ -160,12 +161,15 @@ fn choose_config(
                     log::info!("EGL says it can present to the window but not natively",);
                 }
                 // Android emulator can't natively present either.
-                let tier_threshold =
-                    if cfg!(target_os = "android") || cfg!(windows) || cfg!(target_env = "ohos") {
-                        1
-                    } else {
-                        2
-                    };
+                let tier_threshold = if cfg!(target_os = "android")
+                    || cfg!(windows)
+                    || cfg!(target_env = "ohos")
+                    || gbm
+                {
+                    1
+                } else {
+                    2
+                };
                 return Ok((config, tier_max >= tier_threshold));
             }
             Ok(None) => {
@@ -418,6 +422,7 @@ impl Inner {
         egl: Arc<EglInstance>,
         display: khronos_egl::Display,
         force_gles_minor_version: wgt::Gles3MinorVersion,
+        gbm: bool,
     ) -> Result<Self, crate::InstanceError> {
         let version = initialize_display(&egl, display)
             .map_err(instance_err("failed to initialize EGL display connection"))?;
@@ -481,7 +486,7 @@ impl Inner {
             }
         }
 
-        let (config, supports_native_window) = choose_config(&egl, display, srgb_kind)?;
+        let (config, supports_native_window) = choose_config(&egl, display, srgb_kind, gbm)?;
 
         let supports_opengl = if version >= (1, 4) {
             let client_apis = egl
@@ -707,13 +712,24 @@ enum WindowKind {
     Wayland,
     X11,
     AngleX11,
+    /// A KMS screen through GBM (`gbm_kms`), no window system.
+    Gbm,
     Unknown,
 }
 
 #[derive(Clone, Debug)]
 struct WindowSystemInterface {
     kind: WindowKind,
+    /// The DRM device and screen, on `WindowKind::Gbm`.
+    #[cfg(target_os = "linux")]
+    kms: Option<Arc<super::gbm_kms::KmsDisplay>>,
 }
+
+/// A swapchain's GBM surface, on `WindowKind::Gbm`.
+#[cfg(target_os = "linux")]
+type KmsSlot = Option<Mutex<super::gbm_kms::KmsSwapchain>>;
+#[cfg(not(target_os = "linux"))]
+type KmsSlot = Option<()>;
 
 #[derive(Debug)]
 pub struct Instance {
@@ -792,7 +808,47 @@ impl crate::Instance for Instance {
         #[cfg(Emscripten)]
         let egl1_5: Option<&Arc<EglInstance>> = Some(&egl);
 
+        #[cfg(target_os = "linux")]
+        let mut kms: Option<Arc<super::gbm_kms::KmsDisplay>> = None;
         let (display, wsi_kind) = match (desc.display.map(|d| d.as_raw()), egl1_5) {
+            #[cfg(target_os = "linux")]
+            (Some(handle @ (Rdh::Drm(_) | Rdh::Gbm(_))), egl1_5) => {
+                let opened = match handle {
+                    Rdh::Drm(h) => super::gbm_kms::KmsDisplay::from_drm_fd(h.fd),
+                    Rdh::Gbm(h) => {
+                        super::gbm_kms::KmsDisplay::from_gbm_device(h.gbm_device.as_ptr())
+                    }
+                    _ => unreachable!(),
+                }
+                .map_err(super::gbm_kms::display_error)?;
+                let device = opened.gbm_device();
+                let display = match egl1_5 {
+                    Some(egl)
+                        if client_ext_str.contains("EGL_KHR_platform_gbm")
+                            || client_ext_str.contains("EGL_MESA_platform_gbm") =>
+                    {
+                        log::debug!("Using GBM platform");
+                        unsafe {
+                            egl.get_platform_display(
+                                super::gbm_kms::EGL_PLATFORM_GBM_KHR,
+                                device,
+                                &[khronos_egl::ATTRIB_NONE],
+                            )
+                        }
+                        .map_err(instance_err("failed to get GBM display"))?
+                    }
+                    // EGL 1.4 drivers whose only window system is GBM (Mali blobs) take the
+                    // gbm_device as their native display.
+                    _ => {
+                        log::debug!("Using the default display on a gbm_device");
+                        unsafe { egl.get_display(device) }.ok_or_else(|| {
+                            crate::InstanceError::new("eglGetDisplay(gbm_device) failed".into())
+                        })?
+                    }
+                };
+                kms = Some(Arc::new(opened));
+                (display, WindowKind::Gbm)
+            }
             (Some(Rdh::Windows(_)) | None, Some(egl))
                 if cfg!(windows)
                     && client_ext_str.contains("EGL_ANGLE_platform_angle")
@@ -959,10 +1015,15 @@ impl crate::Instance for Instance {
             egl,
             display,
             desc.backend_options.gl.gles_minor_version,
+            wsi_kind == WindowKind::Gbm,
         )?;
 
         Ok(Instance {
-            wsi: WindowSystemInterface { kind: wsi_kind },
+            wsi: WindowSystemInterface {
+                kind: wsi_kind,
+                #[cfg(target_os = "linux")]
+                kms,
+            },
             flags: desc.flags,
             options: desc.backend_options.gl.clone(),
             inner: Mutex::new(inner),
@@ -1015,6 +1076,8 @@ impl crate::Instance for Instance {
                 }
             }
             (Rwh::Wayland(_), _) => {}
+            #[cfg(target_os = "linux")]
+            (Rwh::Drm(_), _) if self.wsi.kind == WindowKind::Gbm => {}
             #[cfg(Emscripten)]
             (Rwh::Web(_), _) => {}
             other => {
@@ -1136,6 +1199,7 @@ impl super::Device {
 pub struct Swapchain {
     surface: khronos_egl::Surface,
     wl_window: Option<*mut ffi::c_void>,
+    kms: KmsSlot,
     framebuffer: glow::Framebuffer,
     renderbuffer: glow::Renderbuffer,
     /// Extent because the window lies
@@ -1278,19 +1342,27 @@ impl Surface {
                 crate::SurfaceError::Lost
             })?;
 
+        #[cfg(target_os = "linux")]
+        if let (Some(kms_sc), Some(kms)) = (&sc.kms, &self.wsi.kms) {
+            kms.present(&mut kms_sc.lock()).map_err(|e| {
+                log::error!("KMS present failed: {e}");
+                crate::SurfaceError::Other("KMS page flip failed")
+            })?;
+        }
+
         Ok(())
     }
 
     unsafe fn unconfigure_impl(
         &self,
         device: &super::Device,
-    ) -> Option<(khronos_egl::Surface, Option<*mut ffi::c_void>)> {
+    ) -> Option<(khronos_egl::Surface, Option<*mut ffi::c_void>, KmsSlot)> {
         let gl = &device.shared.context.lock();
         match self.swapchain.write().take() {
             Some(sc) => {
                 unsafe { gl.delete_renderbuffer(sc.renderbuffer) };
                 unsafe { gl.delete_framebuffer(sc.framebuffer) };
-                Some((sc.surface, sc.wl_window))
+                Some((sc.surface, sc.wl_window, sc.kms))
             }
             None => None,
         }
@@ -1314,8 +1386,9 @@ impl crate::Surface for Surface {
     ) -> Result<(), crate::SurfaceError> {
         use raw_window_handle::RawWindowHandle as Rwh;
 
-        let (surface, wl_window) = match unsafe { self.unconfigure_impl(device) } {
-            Some((sc, wl_window)) => {
+        let (surface, wl_window, kms_slot) = match unsafe { self.unconfigure_impl(device) } {
+            // A GBM surface keeps the screen's size: it is reused as it is.
+            Some((sc, wl_window, kms_slot)) => {
                 #[cfg(unix)]
                 if let Some(window) = wl_window {
                     wayland_sys::ffi_dispatch!(
@@ -1329,11 +1402,13 @@ impl crate::Surface for Surface {
                     );
                 }
 
-                (sc, wl_window)
+                (sc, wl_window, kms_slot)
             }
             None => {
                 #[cfg_attr(not(unix), expect(unused_mut))]
                 let mut wl_window = None;
+                #[cfg_attr(not(target_os = "linux"), expect(unused_mut))]
+                let mut kms_slot: KmsSlot = None;
                 let (mut temp_xlib_handle, mut temp_xcb_handle);
                 let native_window_ptr = match (self.wsi.kind, self.raw_window_handle) {
                     (WindowKind::Unknown | WindowKind::X11, Rwh::Xlib(handle)) => {
@@ -1363,6 +1438,35 @@ impl crate::Surface for Surface {
                         );
                         wl_window = Some(window.cast());
                         window.cast()
+                    }
+                    #[cfg(target_os = "linux")]
+                    (WindowKind::Gbm, Rwh::Drm(_)) => {
+                        let kms = self.wsi.kms.as_ref().ok_or(crate::SurfaceError::Other(
+                            "GBM window system without a KMS display",
+                        ))?;
+                        // The GBM surface must hold the EGL config's own pixel format.
+                        let visual = self
+                            .egl
+                            .instance
+                            .get_config_attrib(
+                                self.egl.display,
+                                self.config,
+                                khronos_egl::NATIVE_VISUAL_ID,
+                            )
+                            .unwrap_or(0);
+                        let kms_sc = kms
+                            .create_swapchain(
+                                config.extent.width,
+                                config.extent.height,
+                                visual as u32,
+                            )
+                            .map_err(|e| {
+                                log::error!("KMS swapchain: {e}");
+                                crate::SurfaceError::Other("GBM surface creation failed")
+                            })?;
+                        let window = kms_sc.native_window();
+                        kms_slot = Some(Mutex::new(kms_sc));
+                        window
                     }
                     #[cfg(Emscripten)]
                     (WindowKind::Unknown, Rwh::Web(handle)) => handle.id as *mut ffi::c_void,
@@ -1404,6 +1508,8 @@ impl crate::Surface for Surface {
                         target_env = "ohos"
                     )) || cfg!(windows)
                         || self.wsi.kind == WindowKind::AngleX11
+                        // GBM hands out the buffer of each swap: it needs double buffering.
+                        || self.wsi.kind == WindowKind::Gbm
                     {
                         khronos_egl::BACK_BUFFER
                     } else {
@@ -1458,9 +1564,13 @@ impl crate::Surface for Surface {
                 };
 
                 match raw_result {
-                    Ok(raw) => (raw, wl_window),
+                    Ok(raw) => (raw, wl_window, kms_slot),
                     Err(e) => {
                         log::warn!("Error in create_window_surface: {e:?}");
+                        #[cfg(target_os = "linux")]
+                        if let (Some(kms_sc), Some(kms)) = (kms_slot, &self.wsi.kms) {
+                            kms.destroy_swapchain(kms_sc.into_inner());
+                        }
                         return Err(crate::SurfaceError::Lost);
                     }
                 }
@@ -1535,6 +1645,7 @@ impl crate::Surface for Surface {
         *swapchain = Some(Swapchain {
             surface,
             wl_window,
+            kms: kms_slot,
             renderbuffer,
             framebuffer,
             extent: config.extent,
@@ -1548,11 +1659,16 @@ impl crate::Surface for Surface {
     }
 
     unsafe fn unconfigure(&self, device: &super::Device) {
-        if let Some((surface, wl_window)) = unsafe { self.unconfigure_impl(device) } {
+        if let Some((surface, wl_window, _kms_slot)) = unsafe { self.unconfigure_impl(device) } {
             self.egl
                 .instance
                 .destroy_surface(self.egl.display, surface)
                 .unwrap();
+            // The GBM surface goes after the EGL surface drawn into it.
+            #[cfg(target_os = "linux")]
+            if let (Some(kms_sc), Some(kms)) = (_kms_slot, &self.wsi.kms) {
+                kms.destroy_swapchain(kms_sc.into_inner());
+            }
             if let Some(_window) = wl_window {
                 #[cfg(unix)]
                 wayland_sys::ffi_dispatch!(
