@@ -48,12 +48,36 @@ static TICK: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 static SEEN: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    /// The mobs that sat out this thread's last mob pass, until their states are described.
+    static ASLEEP: std::cell::RefCell<horizon_client::fast_hash::FxHashSet<u32>> =
+        std::cell::RefCell::default();
+}
+
+/// `HORIZON_MOB_STATE_REUSE=1`: what the players are told of a mob that sat out the tick is kept
+/// from the tick before instead of built again.
+fn reuse_states() -> bool {
+    static REUSE: OnceLock<bool> = OnceLock::new();
+    *REUSE.get_or_init(|| std::env::var("HORIZON_MOB_STATE_REUSE").is_ok_and(|v| v == "1"))
+}
+
+/// Whether the mob sat out the tick's mob pass, so nothing it does itself changed it.
+pub(in crate::game) fn asleep(id: u32) -> bool {
+    ASLEEP.with_borrow(|asleep| asleep.contains(&id))
+}
+
+/// The states of the tick are described: what changes from here on is for the next pass to tell.
+pub(in crate::game) fn wake_all() {
+    ASLEEP.with_borrow_mut(|asleep| asleep.clear());
+}
+
 /// A new mob pass: advances the tick the staggering counts from, and logs how many mob ticks
 /// were skipped every 30 s.
 pub(super) fn begin_pass() {
     if rules().is_none() {
         return;
     }
+    wake_all();
     let tick = TICK.fetch_add(1, Ordering::Relaxed) + 1;
     if tick % 600 == 0 {
         let skipped = SKIPPED.swap(0, Ordering::Relaxed);
@@ -76,13 +100,17 @@ pub(super) fn skip(m: &horizon_client::mobs::Mob, nearest2: Option<f64>) -> bool
     if d2 <= r.near2 || (m.hostile() && d2 <= r.monster_near2) {
         return false;
     }
-    if m.hurt_time > 0 || m.fire_ticks > 0 || m.fall_distance > 0.0 {
+    // A dead mob's body counts its 20 ticks down at the usual pace.
+    if !m.alive() || m.hurt_time > 0 || m.fire_ticks > 0 || m.fall_distance > 0.0 {
         return false;
     }
     let every = if d2 <= r.mid2 { r.mid_every } else { r.far_every };
     let tick = TICK.load(Ordering::Relaxed);
     let skip = (tick + u64::from(m.id)) % every != 0;
     if skip {
+        if reuse_states() {
+            ASLEEP.with_borrow_mut(|asleep| asleep.insert(m.id));
+        }
         SKIPPED.fetch_add(1, Ordering::Relaxed);
     }
     skip

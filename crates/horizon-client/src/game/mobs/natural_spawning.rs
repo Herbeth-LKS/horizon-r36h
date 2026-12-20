@@ -91,6 +91,24 @@ impl Default for SpawnTicks {
     }
 }
 
+/// R36H port: ticks from one natural spawning pass to the next (`HORIZON_SPAWN_EVERY`, off at 1,
+/// vanilla's). Mobs come back that much more slowly under the same caps. Only divisors of 400
+/// up to 20: creatures spawn on the ticks that are multiples of 400.
+fn spawn_every() -> i64 {
+    static EVERY: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let every = std::env::var("HORIZON_SPAWN_EVERY")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n| (1..=20).contains(n) && 400 % n == 0)
+            .unwrap_or(1);
+        if every > 1 {
+            log::info!("Horizon: natural spawning every {every} ticks");
+        }
+        every
+    })
+}
+
 impl SpawnTicks {
     /// The ticks between `category`'s passes. `Misc` never spawns naturally: 1.
     pub(super) fn of(&self, category: Category) -> u32 {
@@ -1914,6 +1932,12 @@ impl<'a> Game<'a> {
         if self.world_debug {
             return;
         }
+        // R36H port: one pass every few ticks, for a slow CPU. Never while it thunders: the
+        // lightning is rolled in this pass.
+        let every = spawn_every();
+        if every > 1 && self.world.game_time % every != 0 && !self.thundering_now() {
+            return;
+        }
         let mut laps = horizon_client::spans::laps();
         let players = self.spawning_players();
         let mut scratch = std::mem::take(&mut self.spawn_scratch);
@@ -1926,8 +1950,10 @@ impl<'a> Game<'a> {
         }
         let spawnable = self.spawning_chunks(&players, &mut scratch);
         laps.lap("sn_candidates");
+        // The ticks this pass stands for (a thunderstorm's passes stand for themselves).
+        let inhabited = if self.thundering_now() { 1 } else { every };
         for &key in &scratch.candidates {
-            *self.world.inhabited.entry(key).or_insert(0) += 1;
+            *self.world.inhabited.entry(key).or_insert(0) += inhabited;
         }
         laps.lap("sn_inhabited");
         // The candidates are shuffled (and thunder rolled over them)

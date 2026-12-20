@@ -2331,7 +2331,7 @@ impl Game<'_> {
         after: u32,
         mut kept: Option<&mut super::lan_idle::IdlePass<'_>>,
     ) {
-        out.clear();
+        out.begin(self.world.game_time);
         let mut states = mob_states::Later::new(self.world.game_time);
         if mod_api::__private::listened(mod_api::HookId::EffectParticleModification) {
             self.lan_effect_particles();
@@ -2386,7 +2386,19 @@ impl Game<'_> {
                 && !m.needs_sync
                 && !hub.disguise_repair_pending(uuid);
             let slot = out.as_slice().len();
-            let e = out.add(m.id as i32, entity_uuid(m.id), kind);
+            // R36H port: a mob that sat out this tick (`creatures/activation.rs`) and was not
+            // hit since keeps the data it was described with last tick.
+            let same = !bare
+                && !m.needs_sync
+                && m.hurt_time == 0
+                && super::creatures::activation::asleep(m.id)
+                && !hub.disguise_repair_pending(uuid)
+                && out.holds(m.id as i32, kind);
+            let e = if same {
+                out.keep(m.id as i32, entity_uuid(m.id), kind)
+            } else {
+                out.add(m.id as i32, entity_uuid(m.id), kind)
+            };
             e.position = place.position;
             (e.yaw, e.pitch, e.head_yaw) = place.rotation;
             e.on_ground = place.on_ground;
@@ -2396,7 +2408,7 @@ impl Game<'_> {
             e.stepped = true;
             (e.idle, e.bare) = (idle, bare);
             e.leash = leash;
-            if bare {
+            if bare || same {
                 continue;
             }
             states.state(self, (slot, index), m, player_entity(), hub, e);
@@ -2404,7 +2416,9 @@ impl Game<'_> {
                 return;
             };
             mob_equipment(m, &mut host.hub, &mut e.equipment);
+            out.mark_whole(slot);
         }
+        super::creatures::activation::wake_all();
         if let Some(host) = self.lan.as_ref() {
             states.fill(self, &self.mobs, host.hub.sync_data(), out);
         }

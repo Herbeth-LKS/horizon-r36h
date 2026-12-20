@@ -186,6 +186,11 @@ pub struct States {
     /// None until the slot resolves; every `i32` (including `i32::MIN`) is a
     /// valid entity id.
     resolved: Vec<Option<(i32, u128)>>,
+    /// R36H port: for each slot, whether its data (entity data, equipment, attributes) is a
+    /// whole description of the entity in it, which `keep` may leave as it is.
+    whole: Vec<bool>,
+    /// The game time of the states in place.
+    time: i64,
 }
 
 impl States {
@@ -193,8 +198,45 @@ impl States {
     pub fn clear(&mut self) {
         self.len = 0;
     }
+    /// `clear`, for the tick at `time`: the last states can be kept only from the tick before.
+    pub fn begin(&mut self, time: i64) {
+        self.clear();
+        if time.wrapping_sub(self.time) != 1 {
+            self.whole.clear();
+        }
+        self.time = time;
+    }
+    /// The next slot's state was described in full.
+    pub fn mark_whole(&mut self, slot: usize) {
+        if self.whole.len() <= slot {
+            self.whole.resize(slot + 1, false);
+        }
+        self.whole[slot] = true;
+    }
+    /// Whether the next slot still holds entity `id` of type `kind`, described in full last tick.
+    pub fn holds(&self, id: i32, kind: &str) -> bool {
+        self.whole.get(self.len) == Some(&true)
+            && self
+                .list
+                .get(self.len)
+                .is_some_and(|e| e.id == id && e.kind == kind)
+    }
+    /// The next entity's state with the data it had last tick, for one that did not change
+    /// (`holds`): only where it is and its flags are reset.
+    pub fn keep(&mut self, id: i32, uuid: u128, kind: &str) -> &mut EntityState {
+        debug_assert!(self.holds(id, kind));
+        let e = &mut self.list[self.len];
+        self.len += 1;
+        let (precise, tracking_range) = (e.precise, e.tracking_range);
+        e.reset_fields(id, uuid, kind);
+        (e.precise, e.tracking_range) = (precise, tracking_range);
+        e
+    }
     /// The next entity's state, reset (`EntityState::reset`).
     pub fn add(&mut self, id: i32, uuid: u128, kind: &str) -> &mut EntityState {
+        if let Some(whole) = self.whole.get_mut(self.len) {
+            *whole = false;
+        }
         if self.len == self.list.len() {
             self.list.push(EntityState::default());
         }
@@ -214,6 +256,9 @@ impl States {
         uuid: u128,
         kind: &str,
     ) -> &mut EntityState {
+        if let Some(whole) = self.whole.get_mut(self.len) {
+            *whole = false;
+        }
         if self.len == self.list.len() {
             self.list.push(EntityState::default());
         }
@@ -226,6 +271,9 @@ impl States {
         e
     }
     pub fn push(&mut self, e: EntityState) {
+        if let Some(whole) = self.whole.get_mut(self.len) {
+            *whole = false;
+        }
         match self.list.get_mut(self.len) {
             Some(slot) => *slot = e,
             None => self.list.push(e),
@@ -2408,6 +2456,44 @@ mod tests {
             equipment,
             "clearing keeps the allocation"
         );
+    }
+
+    /// A state described in full is kept for the same entity in the same slot on the very next
+    /// tick, with its data and a fresh place; never after a gap, for another entity, or twice
+    /// removed from a full description.
+    #[test]
+    fn a_whole_state_is_kept_only_by_the_same_entity_on_the_next_tick() {
+        let mut states = States::default();
+        let describe = |states: &mut States, time| {
+            states.begin(time);
+            let e = states.add(7, 1, "minecraft:cow");
+            e.meta.push((9, serializer::FLOAT, Value::Float(4.0)));
+            e.tracking_range = Some(5.0);
+            e.needs_sync = true;
+            e.position = [1.0; 3];
+            states.mark_whole(0);
+        };
+        describe(&mut states, 10);
+        states.begin(11);
+        assert!(!states.holds(8, "minecraft:cow"));
+        assert!(!states.holds(7, "minecraft:pig"));
+        assert!(states.holds(7, "minecraft:cow"));
+        let e = states.keep(7, 1, "minecraft:cow");
+        assert_eq!(e.meta, [(9, serializer::FLOAT, Value::Float(4.0))]);
+        assert_eq!(e.tracking_range, Some(5.0));
+        assert!(!e.needs_sync);
+        assert_eq!(e.position, [0.0; 3]);
+        // Kept again the tick after, but not past a tick nobody described.
+        states.begin(12);
+        assert!(states.holds(7, "minecraft:cow"));
+        states.begin(14);
+        assert!(!states.holds(7, "minecraft:cow"));
+        // A bare or partial description is not whole.
+        describe(&mut states, 20);
+        states.begin(21);
+        states.add(7, 1, "minecraft:cow").bare = true;
+        states.begin(22);
+        assert!(!states.holds(7, "minecraft:cow"));
     }
 
     #[test]

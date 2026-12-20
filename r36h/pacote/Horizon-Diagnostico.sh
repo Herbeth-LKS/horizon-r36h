@@ -116,9 +116,41 @@ export HORIZON_HUD_ANIMATE=off
 # para não ficarem lentos ao te perseguir. Mob ferido, pegando fogo ou caindo sempre pensa.
 # Formato: perto,meio,a_cada_meio,a_cada_longe,monstro_perto. Vazio desliga.
 export HORIZON_MOB_ACTIVATION=12,24,4,20,24
+# Mob que não pensou neste tick: reaproveita o que já foi dito dele no tick anterior, em vez de
+# montar tudo de novo. 0 desliga.
+export HORIZON_MOB_STATE_REUSE=1
+# Fundo do menu (também aparece ao renascer) em 512 px por face, o que a tela mostra, e mantido na
+# memória: o original de 24 MB era decodificado e enviado de novo a cada renascimento e parava o
+# jogo por mais de 1 s (teste 23). Sem a linha, volta ao original.
+export HORIZON_PANORAMA_MAX=512
+# Procura de mobs novos: 1 = a cada tick, como no jogo original. 4 = a cada 4 ticks, mais leve,
+# mas os mobs demoram mais para reaparecer.
+export HORIZON_SPAWN_EVERY=1
 rm -f "$GAMEDIR"/gl-rastro*.txt "$GAMEDIR"/travado*.txt "$GAMEDIR"/ram*.log "$GAMEDIR"/log-jogo-*.txt
 export RUST_BACKTRACE=1
 export SDL_GAMECONTROLLERCONFIG="${sdl_controllerconfig:-$SDL_GAMECONTROLLERCONFIG}"
+
+# Proteção dos 30 fps: se os gráficos foram trocados por um preset do menu (Ultra, por exemplo) ou
+# ainda não existem, volta aos valores de graficos-30fps/. Só mexe em gráficos: volume, controles e
+# mundos ficam como estão. 0 desliga, para quem quiser escolher os gráficos no menu.
+PROTEGER_GRAFICOS=1
+proteger_graficos() {
+  local certo="$GAMEDIR/graficos-30fps" jogo="$GAMEDIR/game" preset
+  [ "$PROTEGER_GRAFICOS" = 1 ] && [ -s "$certo/horizon-graphics.txt" ] && [ -s "$certo/options.txt" ] || return 0
+  preset=$(sed -n 's/^preset:\([a-z_]*\).*/\1/p' "$jogo/horizon-graphics.txt" 2>/dev/null | head -n1)
+  [ "$preset" = custom ] && [ -s "$jogo/options.txt" ] && return 0
+  echo "gráficos: preset '${preset:-nenhum}', voltando aos dos 30 fps"
+  mkdir -p "$jogo"
+  # Troca só as chaves de graficos-30fps/options.txt; as outras linhas do jogador ficam.
+  touch "$jogo/options.txt"
+  awk -F: 'NR==FNR{novo[$1]=$0; ordem[++n]=$1; next}
+           ($1 in novo){print novo[$1]; feito[$1]=1; next} {print}
+           END{for(i=1;i<=n;i++) if(!(ordem[i] in feito)) print novo[ordem[i]]}' \
+    "$certo/options.txt" "$jogo/options.txt" > "$jogo/options.novo" &&
+    [ -s "$jogo/options.novo" ] && mv -f "$jogo/options.novo" "$jogo/options.txt" &&
+    cp "$certo/horizon-graphics.txt" "$jogo/horizon-graphics.txt"
+}
+proteger_graficos
 
 # Servidor: a primeira linha de servidor.txt (ex.: 192.168.0.10:25565). Vazio abre o menu.
 ARGS=(--resources "$GAMEDIR/resources" --game-dir "$GAMEDIR/game" --fullscreen)

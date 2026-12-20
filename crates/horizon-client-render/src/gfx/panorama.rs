@@ -12,6 +12,44 @@ const BACKGROUND: &str = "assets/minecraft/textures/gui/title/background";
 /// (6 * 4096 * 4096 * 4 = 384 MiB max).
 const MAX_PANORAMA_FACE_SIDE: u32 = 4096;
 
+/// R36H port: the largest face side kept (`HORIZON_PANORAMA_MAX=<pixels>`; unset: as the files
+/// have it). A handheld's 640x480 screen shows about 510 pixels across a face, and the original
+/// 1024 ones cost 24 MiB, decoded and uploaded again at every respawn: the screen behind
+/// "Loading terrain" froze the game for over a second. With it set the cube is also kept on the
+/// GPU between the screens that show it.
+fn face_limit() -> Option<u32> {
+    static LIMIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let limit: u32 = std::env::var("HORIZON_PANORAMA_MAX").ok()?.parse().ok()?;
+        (limit > 0).then_some(limit)
+    })
+}
+
+/// Halves six RGBA layers of `size` squares, averaging 2x2 texels, until a side is at most
+/// `limit` (or odd).
+fn shrink(mut size: u32, mut texels: Vec<u8>, limit: u32) -> (u32, Vec<u8>) {
+    while size > limit && size % 2 == 0 {
+        let (side, half) = (size as usize, size as usize / 2);
+        let mut smaller = Vec::with_capacity(half * half * 4 * 6);
+        for layer in texels.chunks_exact(side * side * 4) {
+            for y in 0..half {
+                for x in 0..half {
+                    let at = (y * 2 * side + x * 2) * 4;
+                    for c in at..at + 4 {
+                        let sum = u16::from(layer[c])
+                            + u16::from(layer[c + 4])
+                            + u16::from(layer[c + side * 4])
+                            + u16::from(layer[c + side * 4 + 4]);
+                        smaller.push(((sum + 2) / 4) as u8);
+                    }
+                }
+            }
+        }
+        (size, texels) = (half as u32, smaller);
+    }
+    (size, texels)
+}
+
 fn cube_extent_within_limit(face_size: u32, max_2d: u32) -> bool {
     face_size > 0 && face_size <= max_2d
 }
@@ -81,6 +119,9 @@ impl Faces {
             }
             files.push(file);
         }
+        if let Some(limit) = face_limit() {
+            (size, texels) = shrink(size, texels, limit);
+        }
         // Decoded once here to check them, and kept for the first cube.
         Ok(Self {
             size,
@@ -101,7 +142,13 @@ impl Faces {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         loaded
-            .or_else(|| decode_faces(&self.files).ok().map(|(_, texels)| texels))
+            .or_else(|| {
+                let (size, texels) = decode_faces(&self.files).ok()?;
+                Some(match face_limit() {
+                    Some(limit) => shrink(size, texels, limit).1,
+                    None => texels,
+                })
+            })
             .unwrap_or_else(|| vec![0; (self.size * self.size * 4 * 6) as usize])
     }
 }
@@ -321,7 +368,9 @@ impl Panorama {
     /// Give the cube's video memory back: no frame draws it until the title
     /// screen shows again.
     pub(super) fn release(&mut self) {
-        self.cube = None;
+        if face_limit().is_none() {
+            self.cube = None;
+        }
     }
 
     fn cube(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::BindGroup {
@@ -417,6 +466,24 @@ impl Rotation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each texel of a halved cube is the mean of its four, layer by layer; a side within the
+    /// limit is left as it is.
+    #[test]
+    fn shrunk_faces_average_their_texels_and_keep_their_layers() {
+        let texels: Vec<u8> = (0..6u8)
+            .flat_map(|layer| {
+                [0u8, 4, 8, 12]
+                    .into_iter()
+                    .flat_map(move |v| [layer * 20 + v, layer, 0, 255])
+            })
+            .collect();
+        let (size, small) = shrink(2, texels.clone(), 1);
+        assert_eq!(size, 1);
+        let expected: Vec<u8> = (0..6u8).flat_map(|l| [l * 20 + 6, l, 0, 255]).collect();
+        assert_eq!(small, expected);
+        assert_eq!(shrink(2, texels.clone(), 2), (2, texels));
+    }
 
     /// CubeMap's cube: its corners' indices, six faces of two triangles.
     #[test]
