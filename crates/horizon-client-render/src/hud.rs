@@ -203,10 +203,32 @@ pub const MAX_ATLAS_SIZE: u32 = 16384;
 /// headless test), [`MAX_ATLAS_SIZE`].
 static ATLAS_TEXTURE_LIMIT: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(MAX_ATLAS_SIZE);
-/// `gpu_limit` as an atlas side: at least a texel, at most [`MAX_ATLAS_SIZE`].
+/// `gpu_limit` as an atlas side: at least a texel, at most [`MAX_ATLAS_SIZE`], and at most
+/// `HORIZON_ATLAS_MAX` when set. A handheld with 1 GiB shared between the system and the GPU
+/// (the R36H) sets it: the default resources lay out 4096x7168 (112 MiB, on the GPU and again
+/// in memory while it uploads), and the layout's own reductions keep them in a smaller side.
 fn clamp_atlas_limit(gpu_limit: u32) -> u32 {
-    gpu_limit.clamp(1, MAX_ATLAS_SIZE)
+    let limit = gpu_limit.clamp(1, MAX_ATLAS_SIZE);
+    env_atlas_max().map_or(limit, |max| limit.min(max))
 }
+/// `HORIZON_ATLAS_MAX`, read once: a side of at least 1024, for a device short of memory.
+fn env_atlas_max() -> Option<u32> {
+    static ENV_MAX: OnceLock<Option<u32>> = OnceLock::new();
+    *ENV_MAX.get_or_init(|| {
+        let max = std::env::var("HORIZON_ATLAS_MAX")
+            .ok()?
+            .trim()
+            .parse::<u32>()
+            .ok()?;
+        let max = max.max(1024);
+        log::info!("Horizon: HUD atlas limited to {max}x{max} (HORIZON_ATLAS_MAX)");
+        Some(max)
+    })
+}
+/// With `HORIZON_ATLAS_MAX`, the largest side a title panorama face takes in the atlas: the
+/// three a run-time slot shows are 1024x1024 each in the default resources (3 Mi texels,
+/// GUI pictures the layout's reductions never touch), and draw at their old size from these.
+const LOW_MEMORY_SLOT_PICTURE: u32 = 256;
 /// Note the device's texture limit for the atlases built from now on
 /// (`Renderer::new`, before it wakes the loads waiting for its adapter).
 pub(crate) fn note_atlas_limit(gpu_limit: u32) {
@@ -223,7 +245,7 @@ pub(crate) fn atlas_limit() -> u32 {
 /// 128x128 atlas slots for map textures. A lobby paints its signs as walls of
 /// framed maps, so the pool holds a wall; too few slots re-upload every map
 /// every frame. 26.3's `MapTextureManager` keeps a texture per map instead.
-pub const MAP_SLOTS: usize = 256;
+pub const MAP_SLOTS: usize = 32;
 /// The atlas sprite of map slot `slot` (`horizon/map{slot}`), named once:
 /// every map shown asks for its slot's each frame.
 pub fn map_slot_sprite(slot: usize) -> Option<&'static str> {
@@ -1844,6 +1866,26 @@ impl HudAtlas {
             }
             Self::slots(&mut images, crate::trims::slot_size(root), mod_image);
             images.push((MISSING_SPRITE.into(), 16, 16, missing_image()));
+        }
+        if env_atlas_max().is_some() {
+            for (name, w, h, pixels) in &mut images {
+                let path = name.split_once(':').map_or(name.as_str(), |(_, p)| p);
+                let side = (*w).max(*h);
+                if !path.starts_with("gui/title/background/")
+                    || pixels.is_empty()
+                    || side <= LOW_MEMORY_SLOT_PICTURE
+                {
+                    continue;
+                }
+                let scale = |v: u32| {
+                    (u64::from(v) * u64::from(LOW_MEMORY_SLOT_PICTURE) / u64::from(side)).max(1)
+                        as u32
+                };
+                let (nw, nh) = (scale(*w), scale(*h));
+                gui_sizes.entry(name.clone()).or_insert((*w, *h));
+                *pixels = model_reducing::scaled(pixels, (*w, *h), (nw, nh));
+                (*w, *h) = (nw, nh);
+            }
         }
         // Blurred sprites are sampled linearly in the atlas (screen.wgsl): a
         // border wrapped from their own edges keeps the filter off their

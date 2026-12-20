@@ -96,6 +96,12 @@ mod egl;
 // X11 or Wayland window system.
 #[cfg(all(not(webgl), target_os = "linux"))]
 mod gbm_kms;
+#[cfg(all(not(webgl), target_os = "linux"))]
+mod kms_splash;
+#[cfg(not(target_family = "wasm"))]
+mod gl_stats;
+#[cfg(not(target_family = "wasm"))]
+mod gl_trace;
 #[cfg(all(not(webgl), any(not(windows), windows_angle)))]
 pub use self::egl::{AdapterContext, AdapterContextLock, Instance, Surface};
 

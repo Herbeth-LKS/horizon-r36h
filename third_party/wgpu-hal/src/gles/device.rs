@@ -975,6 +975,9 @@ impl crate::Device for super::Device {
         &self,
         desc: &crate::BufferDescriptor,
     ) -> Result<(super::Buffer, wgt::BufferAddress), crate::DeviceError> {
+        #[cfg(not(target_family = "wasm"))]
+        let _part = super::gl_stats::time(super::gl_stats::Part::Buffers);
+        let _step = super::gl_trace::step(|| format!("create_buffer {:?} {} bytes {:?}", desc.label, desc.size, desc.usage));
         let target = if desc.usage.contains(wgt::BufferUses::INDEX) {
             glow::ELEMENT_ARRAY_BUFFER
         } else {
@@ -1096,6 +1099,7 @@ impl crate::Device for super::Device {
         };
 
         self.counters.buffers.add(1);
+        note_allocation("buffer", desc.label, desc.size);
 
         Ok((
             super::Buffer {
@@ -1114,6 +1118,9 @@ impl crate::Device for super::Device {
     }
 
     unsafe fn destroy_buffer(&self, buffer: super::Buffer) {
+        #[cfg(not(target_family = "wasm"))]
+        let _part = super::gl_stats::time(super::gl_stats::Part::Buffers);
+        let _step = super::gl_trace::step(|| format!("destroy_buffer {:?}", buffer.raw));
         if buffer.drop_guard.is_none() {
             if let Some(raw) = buffer.raw {
                 let gl = &self.shared.context.lock();
@@ -1137,6 +1144,9 @@ impl crate::Device for super::Device {
         buffer: &super::Buffer,
         range: crate::MemoryRange,
     ) -> Result<crate::BufferMapping, crate::DeviceError> {
+        #[cfg(not(target_family = "wasm"))]
+        let _part = super::gl_stats::time(super::gl_stats::Part::Map);
+        let _step = super::gl_trace::step(|| format!("map_buffer {:?} {range:?} flags {:#x}", buffer.raw, buffer.map_flags));
         let is_coherent = buffer.map_flags & glow::MAP_COHERENT_BIT != 0;
         let ptr = match buffer.raw {
             None => {
@@ -1189,6 +1199,9 @@ impl crate::Device for super::Device {
         })
     }
     unsafe fn unmap_buffer(&self, buffer: &super::Buffer) {
+        #[cfg(not(target_family = "wasm"))]
+        let _part = super::gl_stats::time(super::gl_stats::Part::Map);
+        let _step = super::gl_trace::step(|| format!("unmap_buffer {:?}", buffer.raw));
         let gl = &self.shared.context.lock();
         let mut map_state = buffer.map_state.lock();
         if core::mem::replace(&mut map_state.mapped, false) {
@@ -1206,6 +1219,8 @@ impl crate::Device for super::Device {
     where
         I: Iterator<Item = crate::MemoryRange>,
     {
+        #[cfg(not(target_family = "wasm"))]
+        let _part = super::gl_stats::time(super::gl_stats::Part::Map);
         let gl = &self.shared.context.lock();
         let map_state = buffer.map_state.lock();
         if map_state.mapped {
@@ -1234,6 +1249,7 @@ impl crate::Device for super::Device {
         &self,
         desc: &crate::TextureDescriptor,
     ) -> Result<super::Texture, crate::DeviceError> {
+        let _step = super::gl_trace::step(|| format!("create_texture {:?} {:?} {:?} mips {} {:?}", desc.label, desc.size, desc.format, desc.mip_level_count, desc.usage));
         let gl = &self.shared.context.lock();
 
         let render_usage = wgt::TextureUses::COLOR_TARGET
@@ -1456,6 +1472,23 @@ impl crate::Device for super::Device {
         };
 
         self.counters.textures.add(1);
+        {
+            let texel = u64::from(desc.format.block_copy_size(None).unwrap_or(4));
+            let (bw, bh) = desc.format.block_dimensions();
+            let base = u64::from(desc.size.width.div_ceil(bw))
+                * u64::from(desc.size.height.div_ceil(bh))
+                * u64::from(desc.size.depth_or_array_layers)
+                * texel
+                * u64::from(desc.sample_count);
+            // A full mip chain adds a third.
+            let bytes = if desc.mip_level_count > 1 {
+                base * 4 / 3
+            } else {
+                base
+            };
+            note_allocation("texture", desc.label, bytes);
+        }
+        drop(super::gl_trace::step(|| format!("  made {:?} for {:?}", inner, desc.label)));
 
         Ok(super::Texture {
             inner,
@@ -1469,6 +1502,7 @@ impl crate::Device for super::Device {
     }
 
     unsafe fn destroy_texture(&self, texture: super::Texture) {
+        let _step = super::gl_trace::step(|| format!("destroy_texture {:?}", texture.inner));
         if texture.drop_guard.is_none() {
             let gl = &self.shared.context.lock();
             match texture.inner {
@@ -2125,6 +2159,7 @@ impl crate::Device for super::Device {
         if fence.satisfied(wait_value) {
             return Ok(true);
         }
+        let _step = super::gl_trace::step(|| format!("fence wait for {wait_value}, timeout {timeout:?}"));
 
         let gl = &self.shared.context.lock();
         // MAX_CLIENT_WAIT_TIMEOUT_WEBGL is:
@@ -2198,3 +2233,19 @@ impl crate::Device for super::Device {
 unsafe impl Sync for super::Device {}
 #[cfg(send_sync)]
 unsafe impl Send for super::Device {}
+
+/// Bytes of GL buffers and textures made so far (frees not counted): with the large ones
+/// logged, the log shows what a device short of memory was asked for last.
+static ALLOCATED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn note_allocation(kind: &str, label: crate::Label, bytes: u64) {
+    let total = ALLOCATED.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    if bytes >= 2 << 20 {
+        log::info!(
+            "GL memory: {kind} {:?} {:.1} MiB (made so far: {} MiB)",
+            label.unwrap_or(""),
+            bytes as f64 / f64::from(1 << 20),
+            total >> 20
+        );
+    }
+}

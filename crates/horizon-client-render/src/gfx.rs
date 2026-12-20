@@ -531,6 +531,29 @@ impl<'a> SectionLists<'a> {
 }
 
 /// Bytes of `texture` with every mip level of every layer.
+/// R36H port: with `WGPU_GLES_STATS` set, log every 10 s how many GUI atlas sprites the
+/// animation rewrote (`hud/animate.rs`), each a copy of its own.
+pub(crate) fn note_hud_animation(uploaded: usize) {
+    use std::sync::Mutex;
+    static STATE: Mutex<Option<(std::time::Instant, usize, usize)>> = Mutex::new(None);
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("WGPU_GLES_STATS").is_some()) {
+        return;
+    }
+    let mut state = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (since, calls, total) = state.get_or_insert_with(|| (std::time::Instant::now(), 0, 0));
+    *calls += 1;
+    *total += uploaded;
+    let secs = since.elapsed().as_secs_f64();
+    if secs >= 10.0 {
+        log::info!(
+            "GUI sprite animation over {secs:.0}s: {calls} passes, {total} sprites copied ({:.1}/s)",
+            *total as f64 / secs
+        );
+        *state = None;
+    }
+}
+
 pub(crate) fn texture_bytes(texture: &wgpu::Texture) -> u64 {
     let size = texture.size();
     let block = u64::from(texture.format().block_copy_size(None).unwrap_or(4));

@@ -153,7 +153,19 @@ fn choose_config(
         }
         attributes.push(khronos_egl::NONE);
 
-        match egl.choose_first_config(display, &attributes) {
+        let mut chosen = egl.choose_first_config(display, &attributes);
+        // Mesa's GBM configs draw to windows only: the context then goes current with no
+        // surface (EGL_KHR_surfaceless_context) instead of a pbuffer. Mali's have pbuffers.
+        if gbm && matches!(chosen, Ok(None)) {
+            if let Some(at) = attributes
+                .chunks_exact(2)
+                .position(|a| a[0] == khronos_egl::SURFACE_TYPE)
+            {
+                attributes[at * 2 + 1] &= !khronos_egl::PBUFFER_BIT;
+                chosen = egl.choose_first_config(display, &attributes);
+            }
+        }
+        match chosen {
             Ok(Some(config)) => {
                 if tier_max == 1 {
                     //Note: this has been confirmed to malfunction on Intel+NV laptops,
@@ -1233,11 +1245,20 @@ impl Surface {
         context: &AdapterContext,
         damage_rects: &[wgt::Rect<u32>],
     ) -> Result<(), crate::SurfaceError> {
+        let _step = super::gl_trace::step(|| String::from("present (blit + eglSwapBuffers + KMS)"));
+        let present_timer = super::gl_stats::time(super::gl_stats::Part::Present);
         let gl = unsafe { context.get_without_egl_lock() };
         let swapchain = self.swapchain.read();
         let sc = swapchain.as_ref().ok_or(crate::SurfaceError::Other(
             "Surface has no swap-chain configured",
         ))?;
+        // The previous frame's flip lands here, just before this frame needs a buffer, so its
+        // wait overlapped the frame's CPU work (WGPU_KMS_FLIP_WAIT=late).
+        #[cfg(target_os = "linux")]
+        if let (Some(kms_sc), Some(kms)) = (&sc.kms, &self.wsi.kms) {
+            kms.before_swap(&mut kms_sc.lock());
+        }
+        let blit_timer = super::gl_stats::time(super::gl_stats::Part::Blit);
 
         self.egl
             .instance
@@ -1296,6 +1317,12 @@ impl Surface {
 
         unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
 
+        #[cfg(not(target_family = "wasm"))]
+        if super::gl_stats::finish_before_swap() {
+            let _finish = super::gl_stats::time(super::gl_stats::Part::Finish);
+            unsafe { gl.finish() };
+        }
+
         match self.swap_buffers_with_damage {
             Some(swap_with_damage) if !damage_rects.is_empty() => {
                 // EGL uses a bottom-left origin.
@@ -1324,6 +1351,8 @@ impl Surface {
                 }
             }
             _ => {
+                drop(blit_timer);
+                let _swap = super::gl_stats::time(super::gl_stats::Part::SwapBuffers);
                 self.egl
                     .instance
                     .swap_buffers(self.egl.display, sc.surface)
@@ -1344,11 +1373,14 @@ impl Surface {
 
         #[cfg(target_os = "linux")]
         if let (Some(kms_sc), Some(kms)) = (&sc.kms, &self.wsi.kms) {
+            let _kms = super::gl_stats::time(super::gl_stats::Part::Kms);
             kms.present(&mut kms_sc.lock()).map_err(|e| {
                 log::error!("KMS present failed: {e}");
                 crate::SurfaceError::Other("KMS page flip failed")
             })?;
         }
+        drop(present_timer);
+        super::gl_stats::frame();
 
         Ok(())
     }
@@ -1384,6 +1416,7 @@ impl crate::Surface for Surface {
         device: &super::Device,
         config: &crate::SurfaceConfiguration,
     ) -> Result<(), crate::SurfaceError> {
+        let _step = super::gl_trace::step(|| alloc::format!("configure surface {:?} {:?}", config.extent, config.format));
         use raw_window_handle::RawWindowHandle as Rwh;
 
         let (surface, wl_window, kms_slot) = match unsafe { self.unconfigure_impl(device) } {
@@ -1659,6 +1692,7 @@ impl crate::Surface for Surface {
     }
 
     unsafe fn unconfigure(&self, device: &super::Device) {
+        let _step = super::gl_trace::step(|| String::from("unconfigure surface (eglDestroySurface + GBM surface)"));
         if let Some((surface, wl_window, _kms_slot)) = unsafe { self.unconfigure_impl(device) } {
             self.egl
                 .instance

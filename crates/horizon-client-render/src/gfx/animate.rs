@@ -392,12 +392,25 @@ impl SpriteAnimator {
     /// 4.3).
     pub fn compute(adapter: &wgpu::Adapter, device: &wgpu::Device) -> bool {
         let limits = device.limits();
-        adapter
+        let shaders = adapter
             .get_downlevel_capabilities()
             .flags
-            .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+            .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS);
+        let ok = shaders
             && limits.max_storage_textures_per_shader_stage >= 1
-            && limits.max_storage_buffers_per_shader_stage >= 2
+            && limits.max_storage_buffers_per_shader_stage >= 2;
+        // `HORIZON_ANIMATE_COMPUTE=force` tries the compute path past the limits (R36H port):
+        // a pipeline the device refuses still falls back to the CPU (`pipeline`).
+        let forced = shaders && std::env::var("HORIZON_ANIMATE_COMPUTE").as_deref() == Ok("force");
+        log::info!(
+            "Horizon: animated sprites on the {} (compute shaders {shaders}, storage textures {}, \
+             storage buffers {} per stage{})",
+            if ok || forced { "GPU" } else { "CPU" },
+            limits.max_storage_textures_per_shader_stage,
+            limits.max_storage_buffers_per_shader_stage,
+            if forced && !ok { ", forced" } else { "" },
+        );
+        ok || forced
     }
 
     /// Every sprite is rewritten on the next `animate`: a frame given up (#13624) dropped the
@@ -456,6 +469,17 @@ impl SpriteAnimator {
         active: Option<&[u64]>,
         timing: Option<&mut super::pack_timing::PassTiming>,
     ) {
+        // `HORIZON_ANIMATE_EVERY=N` (R36H port): sprites move every N ticks, each to the frame
+        // of its tick, so animations keep their speed with N times fewer rewrites.
+        static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let every = *EVERY.get_or_init(|| {
+            std::env::var("HORIZON_ANIMATE_EVERY")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|n| *n > 1)
+                .unwrap_or(1)
+        });
+        let tick = tick - tick % every;
         if self.collect(tick, inputs, active) == 0 {
             return;
         }

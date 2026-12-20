@@ -163,7 +163,9 @@ static TABLE: LazyLock<Vec<Def>> = LazyLock::new(|| {
         def("renderClouds", O(Clouds), V::Int(2)),
         i("cloudRange", 2, 128, 128),
         i("renderDistance", 2, MAX_RENDER_DISTANCE, 12),
-        i("simulationDistance", 5, 32, 12),
+        // R36H port: down to 2 (vanilla 5), so the integrated server can load and tick as
+        // little as the view on a 4-core handheld.
+        i("simulationDistance", 2, 32, 12),
         u("screenEffectScale", 1.0),
         def("soundDevice", O(AnyStr), V::Str(String::new())),
         b("vignette", true),

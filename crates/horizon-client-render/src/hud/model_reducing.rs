@@ -318,7 +318,7 @@ impl HudAtlas {
 }
 
 /// `pixels` (`from`, RGBA) at `to`, nearest texel.
-fn scaled(pixels: &[u8], from: (u32, u32), to: (u32, u32)) -> Vec<u8> {
+pub(super) fn scaled(pixels: &[u8], from: (u32, u32), to: (u32, u32)) -> Vec<u8> {
     let ((w, h), (nw, nh)) = (from, to);
     let mut out = Vec::with_capacity((nw * nh * 4) as usize);
     for y in 0..nh {

@@ -938,6 +938,9 @@ impl super::Queue {
                     .rows_per_image
                     .map_or(0, |rpi| block_height * rpi);
 
+                if src.raw.is_some() {
+                    unsafe { before_buffer_upload(gl, src.map_flags == 0) };
+                }
                 unsafe { gl.bind_texture(dst_target, Some(dst)) };
                 unsafe { gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, row_texels as i32) };
                 unsafe { gl.pixel_store_i32(glow::UNPACK_IMAGE_HEIGHT, column_texels as i32) };
@@ -2090,6 +2093,10 @@ impl crate::Queue for super::Queue {
         (signal_fence, signal_value): (&super::Fence, crate::FenceValue),
     ) -> Result<(), crate::DeviceError> {
         let shared = Arc::clone(&self.shared);
+        #[cfg(not(target_family = "wasm"))]
+        let _timer = super::gl_stats::time(super::gl_stats::Part::Submit);
+        #[cfg(not(target_family = "wasm"))]
+        let _submit = super::gl_trace::step(|| alloc::format!("submit {} command buffer(s), signal {signal_value}", command_buffers.len()));
         let gl = &shared.context.lock();
         for cmd_buf in command_buffers.iter() {
             // The command encoder assumes a default state when encoding the command buffer.
@@ -2119,7 +2126,52 @@ impl crate::Queue for super::Queue {
                 }
             }
 
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let mut draws = 0;
+                let mut uploads = 0;
+                for command in cmd_buf.commands.iter() {
+                    match command {
+                        C::Draw { .. }
+                        | C::DrawIndexed { .. }
+                        | C::DrawIndirect { .. }
+                        | C::DrawIndexedIndirect { .. } => draws += 1,
+                        C::CopyBufferToTexture { .. } => uploads += 1,
+                        _ => {}
+                    }
+                }
+                super::gl_stats::count(super::gl_stats::Count::Draws, draws);
+                super::gl_stats::count(super::gl_stats::Count::Uploads, uploads);
+            }
             for command in cmd_buf.commands.iter() {
+                #[cfg(not(target_family = "wasm"))]
+                let _step = super::gl_trace::step(|| alloc::format!("queue: {command:?}"));
+                #[cfg(not(target_family = "wasm"))]
+                let _part = super::gl_stats::time(match command {
+                    C::Draw { .. }
+                    | C::DrawIndexed { .. }
+                    | C::DrawIndirect { .. }
+                    | C::DrawIndexedIndirect { .. }
+                    | C::Dispatch(..)
+                    | C::DispatchIndirect { .. } => super::gl_stats::Part::CmdDraw,
+                    C::ClearBuffer { .. }
+                    | C::CopyBufferToBuffer { .. }
+                    | C::CopyTextureToTexture { .. }
+                    | C::CopyBufferToTexture { .. }
+                    | C::CopyTextureToBuffer { .. } => super::gl_stats::Part::CmdCopy,
+                    C::ResetFramebuffer { .. }
+                    | C::BindAttachment { .. }
+                    | C::ResolveAttachment { .. }
+                    | C::InvalidateAttachments(..)
+                    | C::SetDrawColorBuffers(..)
+                    | C::ClearColorF { .. }
+                    | C::ClearColorU(..)
+                    | C::ClearColorI(..)
+                    | C::ClearDepth(..)
+                    | C::ClearStencil(..)
+                    | C::ClearDepthAndStencil(..) => super::gl_stats::Part::CmdPass,
+                    _ => super::gl_stats::Part::CmdState,
+                });
                 unsafe { self.process(gl, command, &cmd_buf.data_bytes, &cmd_buf.queries) };
             }
 
@@ -2168,3 +2220,42 @@ impl crate::Queue for super::Queue {
 unsafe impl Sync for super::Queue {}
 #[cfg(send_sync)]
 unsafe impl Send for super::Queue {}
+
+/// Copies from a GL buffer into a texture since the last flush, for `WGPU_GLES_UPLOAD_FLUSH`.
+static BUFFER_UPLOADS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Runs before a texture upload read from a GL buffer (a pixel unpack buffer), on drivers that
+/// stall when too many of them wait in one batch: `WGPU_GLES_UPLOAD_FLUSH=N` flushes after
+/// every N, `WGPU_GLES_UPLOAD_FINISH=1` waits for the GPU before each one, and
+/// `WGPU_GLES_UPLOAD_FINISH=nomap` only before those from buffers the CPU never maps (wgpu's
+/// zero buffer, which clears textures, and buffers the GPU wrote). Off by default.
+#[cfg(not(target_family = "wasm"))]
+unsafe fn before_buffer_upload(gl: &glow::Context, unmappable: bool) {
+    static MODE: std::sync::OnceLock<(u32, bool, bool)> = std::sync::OnceLock::new();
+    let &(every, finish, finish_unmappable) = MODE.get_or_init(|| {
+        let every = std::env::var("WGPU_GLES_UPLOAD_FLUSH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let mode = std::env::var("WGPU_GLES_UPLOAD_FINISH").unwrap_or_default();
+        let (finish, finish_unmappable) = (mode == "1", mode == "nomap");
+        if every != 0 || finish || finish_unmappable {
+            log::info!(
+                "GL uploads from buffers: flush every {every}, finish before each: {finish}, \
+                 before those from unmappable buffers: {finish_unmappable}"
+            );
+        }
+        (every, finish, finish_unmappable)
+    });
+    if finish || (finish_unmappable && unmappable) {
+        unsafe { gl.finish() };
+    } else if every != 0
+        && BUFFER_UPLOADS.fetch_add(1, Ordering::Relaxed) + 1 >= every
+    {
+        BUFFER_UPLOADS.store(0, Ordering::Relaxed);
+        unsafe { gl.flush() };
+    }
+}
+
+#[cfg(target_family = "wasm")]
+unsafe fn before_buffer_upload(_gl: &glow::Context, _unmappable: bool) {}

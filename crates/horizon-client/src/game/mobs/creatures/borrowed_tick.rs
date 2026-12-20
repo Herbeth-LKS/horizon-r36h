@@ -213,6 +213,7 @@ impl Game<'_> {
         // The template mobs that hear `general_entity_tick` (#20596): no part
         // subscribed resolves nothing, and a vanilla type never hears it.
         let mut template_ticks = super::template_tick::TemplateTicks::resolve();
+        super::activation::begin_pass();
         loop {
             let mut pause: Option<TickPause> = None;
             let mut retry_rider = None;
@@ -377,6 +378,23 @@ impl Game<'_> {
                         snapshot[slot].removed = true;
                         cursor += 1;
                         continue;
+                    }
+                    // R36H port: far mobs sit out some ticks (`activation.rs`), as a mob outside
+                    // the ticking chunks does.
+                    if !resuming && !retried && !lazy_passengers.contains(&m.id) {
+                        let (x, y, z) = (m.position.x, m.position.y, m.position.z);
+                        let d2 = |p: Vec3| (p.x - x).powi(2) + (p.y - y).powi(2) + (p.z - z).powi(2);
+                        let mut nearest2 = nearest.nearest(x, y, z).map(|p| d2(p.position));
+                        if let Some(p) = base.player.as_ref().filter(|p| p.alive && !p.spectator) {
+                            let own = d2(p.position);
+                            nearest2 = Some(nearest2.map_or(own, |n| n.min(own)));
+                        }
+                        if super::activation::skip(m, nearest2) {
+                            cursor += 1;
+                            resuming = false;
+                            resume_breathing = None;
+                            continue;
+                        }
                     }
                     let (bx, bz) = (m.position.x.floor() as i32, m.position.z.floor() as i32);
                     let each_mob = round.each(&m.kind.id);

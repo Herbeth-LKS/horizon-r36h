@@ -6,6 +6,7 @@
 pub(super) mod biome_facts;
 #[cfg(test)]
 mod borrowed_panic_tests;
+mod activation;
 mod borrowed_tick;
 mod breeding;
 mod combat_adaptations;

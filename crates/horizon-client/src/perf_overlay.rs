@@ -108,6 +108,65 @@ pub struct FrameGraph {
     /// The resolution scale Dynamic Resolution has the world at, in percent, while it is on:
     /// the numbers above were measured at a resolution that moves.
     pub dynamic_scale: Option<u32>,
+    /// `HORIZON_FRAME_LOG=<seconds>`: a summary of the frames in each interval goes to the log.
+    log: FrameLog,
+}
+
+/// Frame times gathered for the periodic summary (`HORIZON_FRAME_LOG`).
+#[derive(Default)]
+struct FrameLog {
+    /// The interval, once read from the environment (`Some(None)`: off).
+    every: Option<Option<Duration>>,
+    since: Option<Instant>,
+    frames: Vec<f32>,
+    cpu: f32,
+    gpu: f32,
+    wait: f32,
+}
+
+impl FrameLog {
+    fn add(&mut self, frame_ms: f32, cpu_ms: f32, gpu_ms: f32, wait_ms: f32) {
+        let every = *self.every.get_or_insert_with(|| {
+            std::env::var("HORIZON_FRAME_LOG")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|s| *s > 0.0)
+                .map(Duration::from_secs_f32)
+        });
+        let Some(every) = every else {
+            return;
+        };
+        let now = Instant::now();
+        let since = *self.since.get_or_insert(now);
+        self.frames.push(frame_ms);
+        self.cpu += cpu_ms;
+        self.gpu += gpu_ms;
+        self.wait += wait_ms;
+        let span = now.duration_since(since);
+        if span < every {
+            return;
+        }
+        let n = self.frames.len() as f32;
+        self.frames.sort_by(f32::total_cmp);
+        let pct = |p: f32| self.frames[((n - 1.0) * p) as usize];
+        let slow = self.frames.iter().filter(|&&f| f > 50.0).count();
+        log::info!(
+            "frames: {:.1} fps over {:.0}s; frame ms median {:.1} p95 {:.1} max {:.1}, {} over 50 ms; \
+             mean cpu {:.1} gpu {:.1} wait {:.1}",
+            n / span.as_secs_f32(),
+            span.as_secs_f32(),
+            pct(0.5),
+            pct(0.95),
+            pct(1.0),
+            slow,
+            self.cpu / n,
+            self.gpu / n,
+            self.wait / n,
+        );
+        self.frames.clear();
+        (self.cpu, self.gpu, self.wait) = (0.0, 0.0, 0.0);
+        self.since = Some(now);
+    }
 }
 impl FrameGraph {
     /// One presented frame's times. `wait_ms`: the render thread blocked on the GPU or the
@@ -119,6 +178,7 @@ impl FrameGraph {
     /// interval of an empty pass.
     pub fn record(&mut self, frame_ms: f32, cpu_ms: f32, gpu_ms: Option<f32>, wait_ms: f32) {
         let gpu = gpu_ms.unwrap_or_else(|| self.frames.back().map_or(0.0, |f| f.2));
+        self.log.add(frame_ms, cpu_ms, gpu, wait_ms);
         if self.frames.len() == HISTORY {
             self.frames.pop_front();
         }

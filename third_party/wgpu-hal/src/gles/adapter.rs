@@ -369,16 +369,39 @@ impl super::Adapter {
             log::debug!("Max vertex shader SSBO == 0 and SSTO != 0. Interpreting as false zero.");
         }
 
-        let max_storage_buffers_per_shader_stage = if vertex_shader_storage_blocks == 0 {
+        let mut max_storage_buffers_per_shader_stage = if vertex_shader_storage_blocks == 0 {
             fragment_shader_storage_blocks
         } else {
             vertex_shader_storage_blocks.min(fragment_shader_storage_blocks)
         };
-        let max_storage_textures_per_shader_stage = if vertex_shader_storage_textures == 0 {
+        let mut max_storage_textures_per_shader_stage = if vertex_shader_storage_textures == 0 {
             fragment_shader_storage_textures
         } else {
             vertex_shader_storage_textures.min(fragment_shader_storage_textures)
         };
+        if supports_storage && supports_compute {
+            let compute_blocks =
+                unsafe { gl.get_parameter_i32(glow::MAX_COMPUTE_SHADER_STORAGE_BLOCKS) } as u32;
+            let compute_images =
+                unsafe { gl.get_parameter_i32(glow::MAX_COMPUTE_IMAGE_UNIFORMS) } as u32;
+            log::info!(
+                "GL storage per stage: buffers vertex {vertex_shader_storage_blocks}, fragment \
+                 {fragment_shader_storage_blocks}, compute {compute_blocks}; images vertex \
+                 {vertex_shader_storage_textures}, fragment {fragment_shader_storage_textures}, \
+                 compute {compute_images}"
+            );
+            // `WGPU_GLES_STORAGE_FROM_COMPUTE=1` (R36H port): report the compute stage's
+            // storage limits where the graphics stages have none (Mali), so compute passes can
+            // bind storage; a render pipeline asking for storage then fails to link.
+            if std::env::var("WGPU_GLES_STORAGE_FROM_COMPUTE").as_deref() == Ok("1") {
+                if max_storage_buffers_per_shader_stage == 0 {
+                    max_storage_buffers_per_shader_stage = compute_blocks;
+                }
+                if max_storage_textures_per_shader_stage == 0 {
+                    max_storage_textures_per_shader_stage = compute_images;
+                }
+            }
+        }
         // Desktop GL 4.0+ and GLES 3.1+ support indirect drawing (glDrawArraysIndirect, glDrawElementsIndirect).
         let indirect_execution =
             supported((3, 1), (4, 0)) || extensions.contains("GL_ARB_draw_indirect");

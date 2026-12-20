@@ -17,7 +17,11 @@ pub fn read_capture(bytes: &[u8]) -> Result<Capture, Error> {
     if follower.sides().next().is_none() {
         return Err(Error::Empty);
     }
-    if let Some(&side) = follower.missing_stops().first() {
+    // HORIZON_PERF_SALVAGE=1: reads what a game killed mid-capture wrote (R36H port: SELECT+START
+    // ends the game with SIGKILL).
+    if let Some(&side) = follower.missing_stops().first()
+        && std::env::var_os("HORIZON_PERF_SALVAGE").is_none()
+    {
         return Err(Error::Unfinished { side });
     }
     Ok(capture)

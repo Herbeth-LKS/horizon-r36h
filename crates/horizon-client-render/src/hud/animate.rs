@@ -9,11 +9,33 @@ impl super::HudRenderer {
         tick: u64,
         animator: &crate::gfx::animate::SpriteAnimator,
     ) {
+        // `HORIZON_HUD_ANIMATE` (R36H port): `off` keeps the GUI atlas's animated sprites on
+        // their first frame; a number N moves them every N ticks, each to its tick's frame.
+        // They are drawn on the CPU and copied one by one, every tick.
+        static EVERY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let every = *EVERY.get_or_init(|| {
+            let every = match std::env::var("HORIZON_HUD_ANIMATE").as_deref() {
+                Ok("off" | "0") => None,
+                Ok(n) => Some(n.parse().ok().filter(|n| *n > 1).unwrap_or(1)),
+                Err(_) => Some(1),
+            };
+            log::info!(
+                "Horizon: {} animated GUI sprites, {}",
+                self.sprite_animations.len(),
+                every.map_or("kept still".to_owned(), |n| format!("moved every {n} tick(s)"))
+            );
+            every
+        });
+        let Some(every) = every else {
+            return;
+        };
+        let tick = tick - tick % every;
         let inputs = animator.mode_inputs();
         let inputs = Some(&inputs);
         let Some(texture) = &self.atlas_texture else {
             return;
         };
+        let mut uploaded = 0_usize;
         for (rect, animation, previous) in &mut self.sprite_animations {
             // `SpriteContents.AnimationState`: the frame from the mcmeta's
             // list, blended into the next one by the sub-frame's thousandths
@@ -56,6 +78,8 @@ impl super::HudRenderer {
                 &pixels,
             );
             *previous = state;
+            uploaded += 1;
         }
+        crate::gfx::note_hud_animation(uploaded);
     }
 }

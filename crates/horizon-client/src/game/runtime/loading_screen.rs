@@ -371,6 +371,9 @@ impl Loading {
             renderer.release_surface();
             if let Some(atlas) = &renderer.hud.atlas_texture {
                 atlas.destroy();
+                // Let the driver free it now, before the world renderer makes its own: on a
+                // device with little memory the two atlases at once are what runs out.
+                renderer.queue.wait();
             }
         }
         let renderer_at = Instant::now();

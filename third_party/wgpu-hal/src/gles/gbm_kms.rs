@@ -126,6 +126,63 @@ struct DrmEventContext {
     page_flip_handler: Option<PageFlipHandler>,
 }
 
+/// `struct pollfd`.
+#[repr(C)]
+struct PollFd {
+    fd: ffi::c_int,
+    events: ffi::c_short,
+    revents: ffi::c_short,
+}
+
+const POLLIN: ffi::c_short = 1;
+
+/// `struct drm_mode_create_dumb`: a plain buffer the CPU draws and the screen shows.
+#[repr(C)]
+#[derive(Default)]
+struct CreateDumb {
+    height: u32,
+    width: u32,
+    bpp: u32,
+    flags: u32,
+    handle: u32,
+    pitch: u32,
+    size: u64,
+}
+
+/// `struct drm_mode_map_dumb`.
+#[repr(C)]
+#[derive(Default)]
+struct MapDumb {
+    handle: u32,
+    pad: u32,
+    offset: u64,
+}
+
+// The ioctl numbers hold the structs' sizes (32, 16 and 4 bytes).
+const DRM_IOCTL_MODE_CREATE_DUMB: ffi::c_ulong = 0xC020_64B2;
+const DRM_IOCTL_MODE_MAP_DUMB: ffi::c_ulong = 0xC010_64B3;
+const DRM_IOCTL_MODE_DESTROY_DUMB: ffi::c_ulong = 0xC004_64B4;
+const _: () = assert!(size_of::<CreateDumb>() == 32 && size_of::<MapDumb>() == 16);
+const PROT_READ_WRITE: ffi::c_int = 3;
+const MAP_SHARED: ffi::c_int = 1;
+
+extern "C" {
+    fn poll(fds: *mut PollFd, nfds: ffi::c_ulong, timeout: ffi::c_int) -> ffi::c_int;
+    fn mmap(
+        addr: *mut ffi::c_void,
+        len: usize,
+        prot: ffi::c_int,
+        flags: ffi::c_int,
+        fd: ffi::c_int,
+        offset: i64,
+    ) -> *mut ffi::c_void;
+    fn munmap(addr: *mut ffi::c_void, len: usize) -> ffi::c_int;
+}
+
+/// How long a page flip may take to land before it is given up on: one lands on the next
+/// vblank, 17 ms at 60 Hz.
+const FLIP_TIMEOUT_MS: ffi::c_int = 500;
+
 type GbmDevice = ffi::c_void;
 type GbmSurface = ffi::c_void;
 type GbmBo = ffi::c_void;
@@ -204,6 +261,11 @@ struct Lib {
         user_data: *mut ffi::c_void,
     ) -> ffi::c_int,
     drm_handle_event: unsafe extern "C" fn(fd: ffi::c_int, ctx: *mut DrmEventContext) -> ffi::c_int,
+    drm_ioctl: unsafe extern "C" fn(
+        fd: ffi::c_int,
+        request: ffi::c_ulong,
+        arg: *mut ffi::c_void,
+    ) -> ffi::c_int,
 }
 
 fn open_first(names: &[&str]) -> Result<libloading::Library, String> {
@@ -255,6 +317,7 @@ impl Lib {
             drm_mode_rm_fb: sym!(drm, "drmModeRmFB"),
             drm_mode_page_flip: sym!(drm, "drmModePageFlip"),
             drm_handle_event: sym!(drm, "drmHandleEvent"),
+            drm_ioctl: sym!(drm, "drmIoctl"),
             _gbm: gbm,
             _drm: drm,
         })
@@ -279,6 +342,26 @@ pub(super) struct KmsDisplay {
     output: Output,
     /// The CRTC's state before the first frame, put back on drop.
     saved_crtc: *mut DrmModeCrtc,
+    /// Framebuffers of destroyed swapchains still on screen: removed once the next swapchain
+    /// sets the mode, so the screen keeps the last frame instead of going dark between them.
+    retired: std::sync::Mutex<Vec<u32>>,
+    /// Swapchains made so far, for the log.
+    swapchains: core::sync::atomic::AtomicU32,
+    /// The swapchain whose page flip the CRTC has queued, if any. The kernel queues one flip a
+    /// CRTC, and every swapchain reads its events from the same descriptor: the next mode set
+    /// or flip, from whichever swapchain (a replaced surface stays alive beside the new one),
+    /// first takes this one's event.
+    in_flight: std::sync::Mutex<Option<u32>>,
+    /// The swapchains alive, by serial. A renderer that replaces another can make its window
+    /// surface while the old one still exists; the old one then lets go of every buffer it
+    /// holds (`park`), or the Mali driver, short of buffers, waits for them forever.
+    live: std::sync::Mutex<Vec<(u32, std::sync::Weak<std::sync::Mutex<Buffers>>)>>,
+    /// A screen simulated on a render node (`WGPU_KMS_SIMULATE=WxH`), for testing off the
+    /// device: every buffer is locked, kept and given back as with a real screen, and the
+    /// mode set, page flips and framebuffers are skipped.
+    simulated: bool,
+    /// The loading screen over the game's first frames (`kms_splash`), if this start has one.
+    splash: Option<super::kms_splash::Splash>,
 }
 
 unsafe impl Send for KmsDisplay {}
@@ -315,6 +398,36 @@ impl KmsDisplay {
     }
 
     fn finish(lib: Lib, fd: RawFd, gbm: *mut GbmDevice, owns_gbm: bool) -> Result<Self, String> {
+        if let Some((w, h)) = std::env::var("WGPU_KMS_SIMULATE").ok().and_then(|v| {
+            let (w, h) = v.split_once('x')?;
+            Some((w.parse::<u16>().ok()?, h.parse::<u16>().ok()?))
+        }) {
+            let mut mode: DrmModeModeInfo = unsafe { core::mem::zeroed() };
+            mode.hdisplay = w;
+            mode.vdisplay = h;
+            mode.vrefresh = 60;
+            log::warn!("KMS: simulated {w}x{h} screen: nothing is shown");
+            let mut display = Self {
+                lib,
+                fd,
+                gbm,
+                owns_gbm,
+                output: Output {
+                    connector_id: 0,
+                    crtc_id: 0,
+                    mode,
+                },
+                saved_crtc: ptr::null_mut(),
+                retired: std::sync::Mutex::new(Vec::new()),
+                swapchains: core::sync::atomic::AtomicU32::new(0),
+                in_flight: std::sync::Mutex::new(None),
+                live: std::sync::Mutex::new(Vec::new()),
+                simulated: true,
+                splash: None,
+            };
+            display.start_splash();
+            return Ok(display);
+        }
         let output = match unsafe { find_output(&lib, fd) } {
             Ok(output) => output,
             Err(e) => {
@@ -331,14 +444,137 @@ impl KmsDisplay {
             output.crtc_id,
             output.mode
         );
-        Ok(Self {
+        let mut display = Self {
             lib,
             fd,
             gbm,
             owns_gbm,
             output,
             saved_crtc,
-        })
+            retired: std::sync::Mutex::new(Vec::new()),
+            swapchains: core::sync::atomic::AtomicU32::new(0),
+            in_flight: std::sync::Mutex::new(None),
+            live: std::sync::Mutex::new(Vec::new()),
+            simulated: false,
+            splash: None,
+        };
+        display.start_splash();
+        Ok(display)
+    }
+
+    /// Puts the loading screen up, when this start has one. Without it the game's own frames
+    /// show from the first, so a failure here only costs the animation.
+    fn start_splash(&mut self) {
+        let Some(config) = super::kms_splash::config() else {
+            return;
+        };
+        match self.splash_on_screen(config) {
+            Ok(splash) => {
+                log::info!("KMS: loading screen on screen");
+                self.splash = Some(splash);
+            }
+            Err(e) => log::warn!("KMS: no loading screen: {e}"),
+        }
+    }
+
+    fn splash_on_screen(
+        &self,
+        config: super::kms_splash::Config,
+    ) -> Result<super::kms_splash::Splash, String> {
+        use super::kms_splash::{first_picture, Pixels, Splash};
+        let (w, h) = self.size();
+        let (width, height) = (w as usize, h as usize);
+        if self.simulated {
+            let mem = Vec::leak(alloc::vec![0u8; width * height * 4]);
+            let pixels = Pixels {
+                mem: mem.as_mut_ptr(),
+                len: mem.len(),
+                pitch: width * 4,
+                width,
+                height,
+            };
+            let base = first_picture(&pixels);
+            // `WGPU_KMS_SPLASH_DUMP=<file>`: the last picture's raw pixels, for a test to look at.
+            return Splash::start(config, pixels, base, |pixels| {
+                if let Some(path) = std::env::var_os("WGPU_KMS_SPLASH_DUMP") {
+                    let bytes = unsafe { core::slice::from_raw_parts(pixels.mem, pixels.len) };
+                    let _ = std::fs::write(path, bytes);
+                }
+            });
+        }
+        let mut dumb = CreateDumb {
+            height: h,
+            width: w,
+            bpp: 32,
+            ..Default::default()
+        };
+        let ioctl = |request, arg: *mut ffi::c_void| unsafe {
+            (self.lib.drm_ioctl)(self.fd, request, arg)
+        };
+        if ioctl(DRM_IOCTL_MODE_CREATE_DUMB, ptr::from_mut(&mut dumb).cast()) != 0 {
+            return Err(format!("dumb buffer: {}", std::io::Error::last_os_error()));
+        }
+        // The framebuffer and the mapping keep the memory: the handle goes at the end of this.
+        let mut handle = dumb.handle;
+        let result = (|| {
+            let mut map = MapDumb {
+                handle,
+                ..Default::default()
+            };
+            if ioctl(DRM_IOCTL_MODE_MAP_DUMB, ptr::from_mut(&mut map).cast()) != 0 {
+                return Err(format!("mapping: {}", std::io::Error::last_os_error()));
+            }
+            let len = dumb.size as usize;
+            let mem = unsafe {
+                mmap(ptr::null_mut(), len, PROT_READ_WRITE, MAP_SHARED, self.fd, map.offset as i64)
+            };
+            if mem as isize == -1 {
+                return Err(format!("mmap: {}", std::io::Error::last_os_error()));
+            }
+            let pixels = Pixels {
+                mem: mem.cast(),
+                len,
+                pitch: dumb.pitch as usize,
+                width,
+                height,
+            };
+            let unmap = |pixels: Pixels| unsafe {
+                munmap(pixels.mem.cast(), pixels.len);
+            };
+            let base = first_picture(&pixels);
+            let mut fb = 0;
+            let ret = unsafe {
+                (self.lib.drm_mode_add_fb)(self.fd, w, h, 24, 32, dumb.pitch, handle, &mut fb)
+            };
+            if ret != 0 {
+                unmap(pixels);
+                return Err(format!("drmModeAddFB failed ({ret})"));
+            }
+            let mut connector = self.output.connector_id;
+            let mut mode = self.output.mode;
+            let ret = unsafe {
+                (self.lib.drm_mode_set_crtc)(
+                    self.fd,
+                    self.output.crtc_id,
+                    fb,
+                    0,
+                    0,
+                    &mut connector,
+                    1,
+                    &mut mode,
+                )
+            };
+            if ret != 0 {
+                self.rm_fb(fb);
+                unmap(pixels);
+                return Err(format!("drmModeSetCrtc failed ({ret})"));
+            }
+            // Removed once the game's first frame has replaced it on screen.
+            self.retired.lock().unwrap_or_else(|e| e.into_inner()).push(fb);
+            Splash::start(config, pixels, base, unmap)
+        })();
+        ioctl(DRM_IOCTL_MODE_DESTROY_DUMB, ptr::from_mut(&mut handle).cast());
+        result
     }
 
     /// The native display EGL takes on the GBM platform.
@@ -370,6 +606,7 @@ impl KmsDisplay {
             );
         }
         let format = if format == 0 { FORMAT_XRGB8888 } else { format };
+        let _step = super::gl_trace::step(|| format!("gbm_surface_create {width}x{height} {format:#x}"));
         let surface = unsafe {
             (self.lib.gbm_surface_create)(
                 self.gbm,
@@ -384,12 +621,48 @@ impl KmsDisplay {
                 "gbm_surface_create({width}x{height}, format {format:#x}) failed"
             ));
         }
-        Ok(KmsSwapchain {
+        let serial = self
+            .swapchains
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let bufs = std::sync::Arc::new(std::sync::Mutex::new(Buffers {
             surface,
             on_screen: ptr::null_mut(),
             queued: ptr::null_mut(),
             flip_pending: false,
+            shown_fb: None,
+            queued_fb: None,
+            parked: false,
+            locked: core::sync::atomic::AtomicI32::new(0),
+        }));
+        // Any flip still queued lands first, so the buffers parked below are the right ones.
+        self.drain_flip();
+        {
+            let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            live.retain(|(_, weak)| weak.strong_count() > 0);
+            log::info!(
+                "KMS: surface {serial}: {width}x{height}, format {format:#x} ({} other surface(s) alive)",
+                live.len()
+            );
+            for (other, weak) in live.iter() {
+                if let Some(other_bufs) = weak.upgrade() {
+                    let mut b = lock_buffers(&other_bufs);
+                    if !b.parked {
+                        self.park(&mut b);
+                        log::info!(
+                            "KMS: surface {other} let go of its buffers for surface {serial}"
+                        );
+                    }
+                }
+            }
+            live.push((serial, std::sync::Arc::downgrade(&bufs)));
+        }
+        Ok(KmsSwapchain {
+            serial,
+            surface,
+            bufs,
             mode_set: false,
+            failed: false,
             framebuffers: HashMap::new(),
         })
     }
@@ -398,22 +671,53 @@ impl KmsDisplay {
     /// flips after that. Waits for the previous flip first, so at most one is in flight and
     /// the buffer it replaced goes back to GBM.
     pub(super) fn present(&self, sc: &mut KmsSwapchain) -> Result<(), String> {
+        let result = self.present_inner(sc);
+        if let Err(e) = &result {
+            // Each failure is a frame that never reaches the screen: say why, once a surface.
+            if !sc.failed {
+                log::error!("KMS: surface {}: frame not shown: {e}", sc.serial);
+                sc.failed = true;
+            }
+        }
+        result
+    }
+
+    fn present_inner(&self, sc: &mut KmsSwapchain) -> Result<(), String> {
         self.wait_for_flip(sc);
-        let bo = unsafe { (self.lib.gbm_surface_lock_front_buffer)(sc.surface) };
+        let bo = {
+            let _step = super::gl_trace::step(|| format!("surface {}: gbm_surface_lock_front_buffer", sc.serial));
+            unsafe { (self.lib.gbm_surface_lock_front_buffer)(sc.surface) }
+        };
         if bo.is_null() {
             return Err(String::from("gbm_surface_lock_front_buffer failed"));
         }
+        // The loading screen is up: the frame is drawn but not shown, and its buffer goes
+        // straight back to GBM; the first frame after it sets the mode.
+        if self.splash.as_ref().is_some_and(super::kms_splash::Splash::holds) {
+            unsafe { (self.lib.gbm_surface_release_buffer)(sc.surface, bo) };
+            return Ok(());
+        }
+        let locked = lock_buffers(&sc.bufs)
+            .locked
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let _step = super::gl_trace::step(|| format!("surface {}: show buffer {bo:?} ({locked} locked)", sc.serial));
         let fb = match self.framebuffer_for(sc, bo) {
             Ok(fb) => fb,
             Err(e) => {
-                unsafe { (self.lib.gbm_surface_release_buffer)(sc.surface, bo) };
+                self.release(&lock_buffers(&sc.bufs), bo);
                 return Err(e);
             }
         };
+        self.drain_flip();
         if !sc.mode_set {
             let mut connector = self.output.connector_id;
             let mut mode = self.output.mode;
-            let ret = unsafe {
+            let ret = if self.simulated {
+                0
+            } else {
+                let _step = super::gl_trace::step(|| format!("surface {}: drmModeSetCrtc fb {fb}", sc.serial));
+                unsafe {
                 (self.lib.drm_mode_set_crtc)(
                     self.fd,
                     self.output.crtc_id,
@@ -424,44 +728,116 @@ impl KmsDisplay {
                     1,
                     &mut mode,
                 )
+                }
             };
             if ret != 0 {
-                unsafe { (self.lib.gbm_surface_release_buffer)(sc.surface, bo) };
+                self.release(&lock_buffers(&sc.bufs), bo);
                 return Err(format!(
                     "drmModeSetCrtc failed ({ret}); is another program holding the screen \
                      (DRM master)?"
                 ));
             }
             sc.mode_set = true;
-            self.release(sc, sc.on_screen);
-            sc.on_screen = bo;
+            sc.failed = false;
+            log::info!("KMS: surface {} on screen", sc.serial);
+            {
+                let mut b = lock_buffers(&sc.bufs);
+                self.release(&b, b.on_screen);
+                b.on_screen = bo;
+                b.shown_fb = Some(fb);
+                b.parked = false;
+            }
+            self.remove_retired();
+            if let Some(splash) = &self.splash {
+                splash.game_shown();
+            }
             return Ok(());
         }
-        let ret = unsafe {
-            (self.lib.drm_mode_page_flip)(
-                self.fd,
-                self.output.crtc_id,
-                fb,
-                DRM_MODE_PAGE_FLIP_EVENT,
-                ptr::null_mut(),
-            )
+        let ret = if self.simulated {
+            0
+        } else {
+            let _step = super::gl_trace::step(|| format!("surface {}: drmModePageFlip fb {fb}", sc.serial));
+            unsafe {
+                (self.lib.drm_mode_page_flip)(
+                    self.fd,
+                    self.output.crtc_id,
+                    fb,
+                    DRM_MODE_PAGE_FLIP_EVENT,
+                    ptr::null_mut(),
+                )
+            }
         };
         if ret != 0 {
-            unsafe { (self.lib.gbm_surface_release_buffer)(sc.surface, bo) };
+            self.release(&lock_buffers(&sc.bufs), bo);
             return Err(format!("drmModePageFlip failed ({ret})"));
         }
-        sc.queued = bo;
-        sc.flip_pending = true;
+        {
+            let mut b = lock_buffers(&sc.bufs);
+            b.queued = bo;
+            b.queued_fb = Some(fb);
+            b.flip_pending = true;
+            b.parked = false;
+        }
+        sc.failed = false;
+        *self.lock_in_flight() = Some(sc.serial);
         // With one buffer on screen and one queued, a GBM surface of two buffers has none left
-        // for the next frame: wait for the flip now instead of stalling the next render.
-        if unsafe { (self.lib.gbm_surface_has_free_buffers)(sc.surface) } == 0 {
+        // for the next frame: wait for the flip now instead of stalling the next render, unless
+        // the next present waits for it before it draws (`before_swap`).
+        if !late_flip_wait() && unsafe { (self.lib.gbm_surface_has_free_buffers)(sc.surface) } == 0 {
             self.wait_for_flip(sc);
         }
         Ok(())
     }
 
-    /// Blocks until the flip in flight, if any, is on screen.
+    /// Before a present draws into the next GBM buffer: with `WGPU_KMS_FLIP_WAIT=late`, the
+    /// previous frame's flip is waited for here instead of right after it was queued, so the
+    /// display's vblank passes while the CPU works on the frame.
+    pub(super) fn before_swap(&self, sc: &mut KmsSwapchain) {
+        if late_flip_wait() {
+            self.wait_for_flip(sc);
+        }
+    }
+
+    /// Blocks until this swapchain's flip, if one is queued, is on screen, and moves its
+    /// buffers along: the one shown replaces the one it covered, which goes back to GBM.
     fn wait_for_flip(&self, sc: &mut KmsSwapchain) {
+        if !lock_buffers(&sc.bufs).flip_pending {
+            return;
+        }
+        if *self.lock_in_flight() == Some(sc.serial) {
+            self.drain_flip();
+        }
+        // Else another swapchain's mode set or flip already took this flip's event.
+        self.complete_flip(&mut lock_buffers(&sc.bufs));
+    }
+
+    /// A flip landed: its buffer is the one shown, and the one it covered goes back to GBM.
+    fn complete_flip(&self, b: &mut Buffers) {
+        if !b.flip_pending {
+            return;
+        }
+        b.flip_pending = false;
+        self.release(b, b.on_screen);
+        b.on_screen = core::mem::replace(&mut b.queued, ptr::null_mut());
+        b.shown_fb = b.queued_fb.take();
+    }
+
+    /// Gives every buffer a replaced swapchain holds back to GBM. Its frame stays on screen
+    /// (the kernel keeps a framebuffer's memory) until the new swapchain's first frame.
+    fn park(&self, b: &mut Buffers) {
+        self.complete_flip(b);
+        self.release(b, b.on_screen);
+        b.on_screen = ptr::null_mut();
+        b.parked = true;
+    }
+
+    fn lock_in_flight(&self) -> std::sync::MutexGuard<'_, Option<u32>> {
+        self.in_flight.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Takes the event of the flip the CRTC has queued, from any swapchain, waiting at most
+    /// [`FLIP_TIMEOUT_MS`]: never blocks for good on an event that will not come.
+    fn drain_flip(&self) {
         unsafe extern "C" fn flipped(
             _fd: ffi::c_int,
             _sequence: ffi::c_uint,
@@ -470,33 +846,60 @@ impl KmsDisplay {
             _user: *mut ffi::c_void,
         ) {
         }
-        if !sc.flip_pending {
+        let mut in_flight = self.lock_in_flight();
+        let Some(serial) = *in_flight else {
+            return;
+        };
+        if self.simulated {
+            *in_flight = None;
             return;
         }
-        let mut ctx = DrmEventContext {
-            version: 2,
-            vblank_handler: None,
-            page_flip_handler: Some(flipped),
+        let mut fds = PollFd {
+            fd: self.fd,
+            events: POLLIN,
+            revents: 0,
         };
-        // The descriptor is blocking: drmHandleEvent's read waits for the flip's event.
-        let ret = unsafe { (self.lib.drm_handle_event)(self.fd, &mut ctx) };
-        if ret != 0 {
-            log::warn!("KMS: drmHandleEvent failed ({ret})");
+        let _step = super::gl_trace::step(|| format!("surface {serial}: wait for the page flip event"));
+        let _wait = super::gl_stats::time(super::gl_stats::Part::FlipWait);
+        let mut ready = unsafe { poll(&mut fds, 1, FLIP_TIMEOUT_MS) };
+        if ready < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            ready = unsafe { poll(&mut fds, 1, FLIP_TIMEOUT_MS) };
         }
-        sc.flip_pending = false;
-        let shown = core::mem::replace(&mut sc.queued, ptr::null_mut());
-        self.release(sc, sc.on_screen);
-        sc.on_screen = shown;
+        if ready > 0 {
+            let mut ctx = DrmEventContext {
+                version: 2,
+                vblank_handler: None,
+                page_flip_handler: Some(flipped),
+            };
+            // Readable: this read returns at once with the queued events.
+            let ret = unsafe { (self.lib.drm_handle_event)(self.fd, &mut ctx) };
+            if ret != 0 {
+                log::warn!("KMS: drmHandleEvent failed ({ret})");
+            }
+        } else {
+            log::warn!(
+                "KMS: surface {serial}: no page flip event within {FLIP_TIMEOUT_MS} ms \
+                 (poll returned {ready}); going on without it"
+            );
+        }
+        *in_flight = None;
     }
 
-    fn release(&self, sc: &KmsSwapchain, bo: *mut GbmBo) {
+    fn release(&self, b: &Buffers, bo: *mut GbmBo) {
         if !bo.is_null() {
-            unsafe { (self.lib.gbm_surface_release_buffer)(sc.surface, bo) };
+            let _step = super::gl_trace::step(|| format!("gbm_surface_release_buffer {bo:?}"));
+            unsafe { (self.lib.gbm_surface_release_buffer)(b.surface, bo) };
+            b.locked.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
         }
     }
 
     fn framebuffer_for(&self, sc: &mut KmsSwapchain, bo: *mut GbmBo) -> Result<u32, String> {
         if let Some(&fb) = sc.framebuffers.get(&(bo as usize)) {
+            return Ok(fb);
+        }
+        if self.simulated {
+            let fb = sc.framebuffers.len() as u32 + 1;
+            sc.framebuffers.insert(bo as usize, fb);
             return Ok(fb);
         }
         let (width, height, stride, format, handle) = unsafe {
@@ -540,19 +943,71 @@ impl KmsDisplay {
         Ok(fb)
     }
 
-    /// Tears a swapchain down after its EGL surface is gone.
+    /// Tears a swapchain down after its EGL surface is gone. Its frame on screen stays there
+    /// (removing a scanned-out framebuffer turns the CRTC off) until the next swapchain's
+    /// first frame replaces it.
     pub(super) fn destroy_swapchain(&self, mut sc: KmsSwapchain) {
         self.wait_for_flip(&mut sc);
+        let (shown, on_screen) = {
+            let b = lock_buffers(&sc.bufs);
+            (b.shown_fb, b.on_screen)
+        };
         for (_, fb) in sc.framebuffers.drain() {
+            if Some(fb) == shown {
+                self.retired
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(fb);
+            } else {
+                self.rm_fb(fb);
+            }
+        }
+        {
+            let mut b = lock_buffers(&sc.bufs);
+            self.release(&b, on_screen);
+            b.on_screen = ptr::null_mut();
+            b.parked = true;
+            let free = unsafe { (self.lib.gbm_surface_has_free_buffers)(sc.surface) };
+            let locked = b.locked.load(core::sync::atomic::Ordering::Relaxed);
+            let message = format!(
+                "KMS: surface {} goes: {locked} buffer(s) still locked, free buffers: {}, \
+                 queued {:?}, flip pending {}",
+                sc.serial,
+                free != 0,
+                b.queued,
+                b.flip_pending
+            );
+            if locked != 0 {
+                log::warn!("{message}");
+            } else {
+                log::info!("{message}");
+            }
+        }
+        let _step = super::gl_trace::step(|| format!("surface {}: gbm_surface_destroy", sc.serial));
+        unsafe { (self.lib.gbm_surface_destroy)(sc.surface) };
+    }
+}
+
+impl KmsDisplay {
+    fn rm_fb(&self, fb: u32) {
+        if !self.simulated {
             unsafe { (self.lib.drm_mode_rm_fb)(self.fd, fb) };
         }
-        self.release(&sc, sc.on_screen);
-        unsafe { (self.lib.gbm_surface_destroy)(sc.surface) };
+    }
+
+    fn remove_retired(&self) {
+        let retired = core::mem::take(&mut *self.retired.lock().unwrap_or_else(|e| e.into_inner()));
+        for fb in retired {
+            self.rm_fb(fb);
+        }
     }
 }
 
 impl Drop for KmsDisplay {
     fn drop(&mut self) {
+        if let Some(splash) = &self.splash {
+            splash.stop();
+        }
         if !self.saved_crtc.is_null() {
             let saved = unsafe { &mut *self.saved_crtc };
             let mut connector = self.output.connector_id;
@@ -570,6 +1025,7 @@ impl Drop for KmsDisplay {
                 (self.lib.drm_mode_free_crtc)(self.saved_crtc);
             }
         }
+        self.remove_retired();
         if self.owns_gbm {
             unsafe { (self.lib.gbm_device_destroy)(self.gbm) };
         }
@@ -578,13 +1034,15 @@ impl Drop for KmsDisplay {
 
 /// The GBM surface behind one EGL window surface, and the buffers it has on screen.
 pub(super) struct KmsSwapchain {
+    /// Which swapchain of the display this is, for the log.
+    serial: u32,
     surface: *mut GbmSurface,
-    /// The buffer being scanned out.
-    on_screen: *mut GbmBo,
-    /// The buffer a pending flip will show.
-    queued: *mut GbmBo,
-    flip_pending: bool,
+    /// The buffers it holds, shared with the display, which parks them when a new swapchain
+    /// replaces this one.
+    bufs: std::sync::Arc<std::sync::Mutex<Buffers>>,
     mode_set: bool,
+    /// A failed present was logged since the last frame shown.
+    failed: bool,
     /// DRM framebuffers by buffer object; GBM reuses its few buffers.
     framebuffers: HashMap<usize, u32>,
 }
@@ -596,9 +1054,32 @@ impl core::fmt::Debug for KmsSwapchain {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("KmsSwapchain")
             .field("framebuffers", &self.framebuffers.len())
-            .field("flip_pending", &self.flip_pending)
+            .field("serial", &self.serial)
             .finish_non_exhaustive()
     }
+}
+
+/// The GBM buffers a swapchain holds locked.
+struct Buffers {
+    surface: *mut GbmSurface,
+    /// The buffer being scanned out (null once parked).
+    on_screen: *mut GbmBo,
+    /// The buffer a pending flip will show.
+    queued: *mut GbmBo,
+    flip_pending: bool,
+    /// The framebuffer on screen, and the one the pending flip shows.
+    shown_fb: Option<u32>,
+    queued_fb: Option<u32>,
+    /// Its buffers went back to GBM for a newer swapchain.
+    parked: bool,
+    /// Buffers locked from GBM and not given back yet.
+    locked: core::sync::atomic::AtomicI32,
+}
+
+unsafe impl Send for Buffers {}
+
+fn lock_buffers(b: &std::sync::Mutex<Buffers>) -> std::sync::MutexGuard<'_, Buffers> {
+    b.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl KmsSwapchain {
@@ -701,3 +1182,15 @@ pub(super) fn display_error(message: String) -> crate::InstanceError {
 
 // drmModeModeInfo is 68 bytes in libdrm's ABI.
 const _: () = assert!(size_of::<DrmModeModeInfo>() == 68);
+
+/// `WGPU_KMS_FLIP_WAIT=late`: wait for a page flip at the next present, not right after it.
+fn late_flip_wait() -> bool {
+    static LATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LATE.get_or_init(|| {
+        let late = std::env::var("WGPU_KMS_FLIP_WAIT").as_deref() == Ok("late");
+        if late {
+            log::info!("KMS: page flips waited for at the next present");
+        }
+        late
+    })
+}
