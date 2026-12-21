@@ -925,6 +925,12 @@ impl Game<'_> {
             self.profile.memory_due = None;
             return;
         }
+        // `HORIZON_PROFILE_MEMORY=0`: none, as counting the memory holds this thread (40 to 60 ms
+        // on an R36H, a stall every ten seconds that only the capture has).
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var("HORIZON_PROFILE_MEMORY").is_ok_and(|v| v == "0")) {
+            return;
+        }
         if self.export_server_calls_blocked() {
             return;
         }

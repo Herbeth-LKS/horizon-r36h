@@ -533,6 +533,16 @@ impl super::Queue {
                 };
                 let size = copy.size.get() as usize;
                 match (src.raw, dst.raw) {
+                    #[cfg(not(target_family = "wasm"))]
+                    (Some(_), Some(_))
+                        if {
+                            use core::sync::atomic::Ordering::Relaxed;
+                            let mut idle = self.gpu_idle.load(Relaxed);
+                            let done =
+                                unsafe { self.busy_copy.copy(gl, src, dst, &copy, &mut idle) };
+                            self.gpu_idle.store(idle, Relaxed);
+                            done
+                        } => {}
                     (Some(ref src), Some(ref dst)) => {
                         unsafe { gl.bind_buffer(copy_src_target, Some(*src)) };
                         unsafe { gl.bind_buffer(copy_dst_target, Some(*dst)) };
@@ -1844,6 +1854,20 @@ impl super::Queue {
                     }
                 };
             }
+            C::GpuTimeBegin(ref range) => {
+                #[cfg(not(target_family = "wasm"))]
+                super::gl_gpu_time::begin(
+                    range.as_ref().map_or("", |r| extract_marker(data_bytes, r)),
+                );
+                #[cfg(target_family = "wasm")]
+                let _ = range;
+            }
+            C::GpuTimeEnd => {
+                #[cfg(not(target_family = "wasm"))]
+                unsafe {
+                    super::gl_gpu_time::end(gl, &self.shared.context)
+                };
+            }
             C::PopDebugGroup => {
                 unsafe {
                     if self
@@ -2110,6 +2134,16 @@ impl crate::Queue for super::Queue {
             if !cmd_buf.commands.is_empty() {
                 unsafe { self.reset_state(gl) };
             }
+            let draws_now = cmd_buf.commands.iter().any(|c| {
+                matches!(
+                    c,
+                    C::Draw { .. }
+                        | C::DrawIndexed { .. }
+                        | C::DrawIndirect { .. }
+                        | C::DrawIndexedIndirect { .. }
+                        | C::ResetFramebuffer { .. }
+                )
+            });
             if let Some(ref label) = cmd_buf.label {
                 if self
                     .shared
@@ -2143,9 +2177,37 @@ impl crate::Queue for super::Queue {
                 super::gl_stats::count(super::gl_stats::Count::Draws, draws);
                 super::gl_stats::count(super::gl_stats::Count::Uploads, uploads);
             }
+            #[cfg(not(target_family = "wasm"))]
+            let mut repeats = super::gl_repeats::Repeats::new();
             for command in cmd_buf.commands.iter() {
                 #[cfg(not(target_family = "wasm"))]
+                match repeats.left(command) {
+                    super::gl_repeats::Left::All => {}
+                    super::gl_repeats::Left::Nothing => continue,
+                    super::gl_repeats::Left::VertexBufferOnly => {
+                        if let C::SetVertexBuffer {
+                            index,
+                            ref buffer,
+                            ref buffer_desc,
+                        } = *command
+                        {
+                            let _part = super::gl_stats::time(super::gl_stats::Part::CmdState);
+                            unsafe {
+                                gl.bind_vertex_buffer(
+                                    index,
+                                    Some(buffer.raw),
+                                    buffer.offset as i32,
+                                    buffer_desc.stride as i32,
+                                )
+                            };
+                        }
+                        continue;
+                    }
+                }
+                #[cfg(not(target_family = "wasm"))]
                 let _step = super::gl_trace::step(|| alloc::format!("queue: {command:?}"));
+                #[cfg(not(target_family = "wasm"))]
+                let _slow = super::gl_stats::slow(command);
                 #[cfg(not(target_family = "wasm"))]
                 let _part = super::gl_stats::time(match command {
                     C::Draw { .. }
@@ -2175,6 +2237,10 @@ impl crate::Queue for super::Queue {
                 unsafe { self.process(gl, command, &cmd_buf.data_bytes, &cmd_buf.queries) };
             }
 
+            if draws_now {
+                self.gpu_idle
+                    .store(false, Ordering::Relaxed);
+            }
             if cmd_buf.label.is_some()
                 && self
                     .shared
@@ -2188,6 +2254,11 @@ impl crate::Queue for super::Queue {
         signal_fence.maintain(gl);
         signal_fence.signal(gl, signal_value)?;
 
+        // The GPU timing fence of what came after the passes, before the flush that sends it.
+        #[cfg(not(target_family = "wasm"))]
+        unsafe {
+            super::gl_gpu_time::submitted(gl, &self.shared.context)
+        };
         // This is extremely important. If we don't flush, the above fences may never
         // be signaled, particularly in headless contexts. Headed contexts will
         // often flush every so often, but headless contexts may not.
@@ -2202,6 +2273,8 @@ impl crate::Queue for super::Queue {
         texture: super::Texture,
         damage_rects: &[wgt::Rect<u32>],
     ) -> Result<(), crate::SurfaceError> {
+        #[cfg(not(target_family = "wasm"))]
+        super::gl_gpu_time::presented();
         unsafe { surface.present(texture, &self.shared.context, damage_rects) }
     }
 

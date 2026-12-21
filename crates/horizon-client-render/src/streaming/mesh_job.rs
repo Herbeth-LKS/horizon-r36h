@@ -52,6 +52,16 @@ pub(super) fn mesh_section(
     if settings.shader_pack {
         mesh.apply_block_layers(&settings.block_layers, &context.tables);
     }
+    // R36H: whole-block faces merged into larger quads, for the lightest shaders' few vertices
+    // (`mesher::merge`); shader packs keep a quad per face for their sources and looks.
+    if !settings.shader_pack
+        && crate::mesher::merge::enabled()
+        && mesh.solid_sources.is_empty()
+        && mesh.solid_looks.is_empty()
+        && !crate::mesher::packed::packing()
+    {
+        crate::mesher::merge::merge_solid(&mut mesh.solid, &mut mesh.solid_tints);
+    }
     mesh.sort_solid();
     *faces = Some((context.tables.clone(), mesher.visibility));
     mesh

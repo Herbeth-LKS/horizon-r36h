@@ -2446,8 +2446,12 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
             }
         },
         move |e| {
-            log::warn!("Horizon: audio stream error: {e}");
             if let Ok(mut m) = on_error.lock() {
+                // A dead stream reports the same error without a pause until it is opened
+                // again: the log has it already.
+                if m.lost.is_none() {
+                    log::warn!("Horizon: audio stream error: {e}");
+                }
                 let gone = matches!(e, cpal::StreamError::DeviceNotAvailable);
                 if m.stream_token
                     .as_ref()

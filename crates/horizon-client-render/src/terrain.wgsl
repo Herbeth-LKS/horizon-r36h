@@ -373,8 +373,12 @@ fn sample_lightmap(sky: f32, block: f32) -> vec4<f32> {
 // integer below 2^24, so it decodes exactly), 1/32 per block for distant
 // terrain tiles (TerrainVertex::tiled). A fading tile negates it past its
 // dither code (gfx/lod.rs's `instance`): the step is the fraction either way.
+// A section's merged faces (mesher/merge.rs, `merged_uv`) write UVs past one block as whole
+// blocks above `UV_STEPS`: 32768 + n - 1 for n blocks.
 fn terrain_uv(packed: vec2<u32>, w: f32) -> vec2<f32> {
-    return vec2<f32>(packed) * instance_step(w);
+    let step = instance_step(w);
+    let merged = (packed > vec2(32768u)) & vec2(step < 1.0 / 1024.0);
+    return select(vec2<f32>(packed) * step, vec2<f32>(packed - vec2(32767u)), merged);
 }
 // A whole section's step (a power of two) carries its fade-in in the mantissa's 23 bits, as
 // `1 - visibility` (gfx.rs's `section_instance`): masked off, the step; the rest is
@@ -883,6 +887,98 @@ fn solid_finish_at(in: TerrainOut, texel: vec4<f32>, color: vec4<f32>, du: vec2<
         return apply_fog(vec4(mix(lit, mask.rgb, mask.a), mix(emissive, emissive_mark, mask.a)), in.spherical, in.cylindrical);
     }
     return apply_fog(vec4(lit, emissive), in.spherical, in.cylindrical);
+}
+// The terrain at its lightest (`HORIZON_TERRAIN_LITE=1`, gfx.rs's `lite_entries`), for a GPU that
+// pays dearly for each pixel (a Mali-G31): the same colour, with the light, the section's
+// fade-in and the fog worked out at the vertices and interpolated, so a pixel is one texture
+// read and one multiply-add, and 7 values cross between the stages instead of 21.
+// It leaves out what such a setup doesn't draw: far terrain's tiles and their dithered fades,
+// RGSS filtering, a resource pack's emissive overlays and HDR output.
+struct LiteWire {
+    @builtin(position) clip: vec4<f32>,
+    // The light times how much of the terrain shows (rgb), and how much does (a): 1 less the fog.
+    @location(0) light: vec4<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) @interpolate(flat) layer: u32,
+}
+fn to_lite(o: TerrainOut) -> LiteWire {
+    let fog = max(linear_fog(o.spherical, globals.fog.x, globals.fog.y),
+                  linear_fog(o.cylindrical, globals.fog.z, globals.fog.w)) * globals.fog_color.a;
+    let shown = o.visibility * (1.0 - fog);
+    return LiteWire(o.clip, vec4(o.color.rgb * shown, shown), o.uv, o.layer);
+}
+@vertex fn vs_lite(
+    @location(0) position: vec3<f32>, @location(1) uv: vec2<u32>,
+    @location(2) layer: u32, @location(3) color: vec4<f32>, @location(4) light: vec2<u32>,
+    @location(5) origin: vec4<f32>) -> LiteWire {
+    return to_lite(terrain_vertex(position, terrain_uv(uv, origin.w), layer, color, light,
+        origin.xyz, origin.w));
+}
+@vertex fn vs_lite_opaque(
+    @location(0) position: vec3<f32>, @location(1) uv: vec2<u32>,
+    @location(2) layer: u32, @location(3) color: vec4<f32>, @location(4) light: vec2<u32>,
+    @location(5) origin: vec4<f32>) -> LiteWire {
+    if !opaque_quad(layer, origin.w) { return LiteWire(vec4(2.0, 2.0, 2.0, 1.0), vec4(0.0), vec2(0.0), 0u); }
+    return to_lite(terrain_vertex(position, terrain_uv(uv, origin.w), layer, color, light,
+        origin.xyz, origin.w));
+}
+@vertex fn vs_lite_cutout(
+    @location(0) position: vec3<f32>, @location(1) uv: vec2<u32>,
+    @location(2) layer: u32, @location(3) color: vec4<f32>, @location(4) light: vec2<u32>,
+    @location(5) origin: vec4<f32>) -> LiteWire {
+    if opaque_quad(layer, origin.w) { return LiteWire(vec4(2.0, 2.0, 2.0, 1.0), vec4(0.0), vec2(0.0), 0u); }
+    return to_lite(terrain_vertex(position, terrain_uv(uv, origin.w), layer, color, light,
+        origin.xyz, origin.w));
+}
+// The same with the section's origin from an array, by instance index (gfx/uniform_origins.rs).
+@group(1) @binding(20) var<uniform> section_origins: array<vec4<f32>, 1024>;
+@vertex fn vs_lite_opaque_indexed(
+    @builtin(instance_index) section: u32,
+    @location(0) position: vec3<f32>, @location(1) uv: vec2<u32>,
+    @location(2) layer: u32, @location(3) color: vec4<f32>, @location(4) light: vec2<u32>) -> LiteWire {
+    let origin = section_origins[section];
+    if !opaque_quad(layer, origin.w) { return LiteWire(vec4(2.0, 2.0, 2.0, 1.0), vec4(0.0), vec2(0.0), 0u); }
+    return to_lite(terrain_vertex(position, terrain_uv(uv, origin.w), layer, color, light,
+        origin.xyz, origin.w));
+}
+@vertex fn vs_lite_cutout_indexed(
+    @builtin(instance_index) section: u32,
+    @location(0) position: vec3<f32>, @location(1) uv: vec2<u32>,
+    @location(2) layer: u32, @location(3) color: vec4<f32>, @location(4) light: vec2<u32>) -> LiteWire {
+    let origin = section_origins[section];
+    if opaque_quad(layer, origin.w) { return LiteWire(vec4(2.0, 2.0, 2.0, 1.0), vec4(0.0), vec2(0.0), 0u); }
+    return to_lite(terrain_vertex(position, terrain_uv(uv, origin.w), layer, color, light,
+        origin.xyz, origin.w));
+}
+// `sample_nearest` at the mip level its gradients give, without asking the sampler to work the
+// gradients out again.
+fn lite_texel(in: LiteWire) -> vec4<f32> {
+    let du = dpdx(in.uv);
+    let dv = dpdy(in.uv);
+    let pixel = 1.0 / globals.filtering.y;
+    // Merged faces take the sprite again per block (`tile_uv`); the gradients stay unwrapped.
+    let texel_coords = tile_uv(in.uv) * globals.filtering.y;
+    let center = round(texel_coords) - 0.5;
+    let offset = clamp((texel_coords - center - 0.5) * pixel
+        / max(sqrt(du * du + dv * dv), vec2(1e-12)) + 0.5, vec2(0.0), vec2(1.0));
+    let lod = 0.5 * log2(max(max(dot(du, du), dot(dv, dv)), 1e-36)) + globals.filtering.w;
+    return sprite_level((center + offset) * pixel, in.layer & 0x7fffu, max(lod, 0.0));
+}
+fn lite_color(in: LiteWire, texel: vec4<f32>) -> vec3<f32> {
+    return texel.rgb * in.light.rgb + globals.fog_color.rgb * (1.0 - in.light.a);
+}
+@fragment fn fs_lite_opaque(in: LiteWire) -> @location(0) vec4<f32> {
+    return frame_stored(vec4(lite_color(in, lite_texel(in)), 1.0));
+}
+@fragment fn fs_lite(in: LiteWire) -> @location(0) vec4<f32> {
+    let texel = lite_texel(in);
+    if texel.a < 0.5 && (in.layer & 0x8000u) == 0u { discard; }
+    return frame_stored(vec4(lite_color(in, texel), 1.0));
+}
+@fragment fn fs_lite_translucent(in: LiteWire) -> @location(0) vec4<f32> {
+    let texel = lite_texel(in);
+    if texel.a < 0.01 { discard; }
+    return frame_stored(vec4(lite_color(in, texel), texel.a));
 }
 // Water, glass and other see-through faces draw whole as they fade in, the
 // layer drawn first in front (gfx.rs's water tiers): dithered, the faded-out

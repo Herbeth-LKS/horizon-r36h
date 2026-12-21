@@ -2162,6 +2162,18 @@ impl HudAtlas {
             .map_or((vec![0; 4], 1, 1), |(w, h, pixels)| (pixels, w, h))
     }
 }
+/// How many HUD vertex buffers take turns (`HORIZON_HUD_RING`, 1 when unset: one buffer).
+fn hud_ring() -> usize {
+    static RING: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *RING.get_or_init(|| {
+        std::env::var("HORIZON_HUD_RING")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n| (1..=8).contains(n))
+            .unwrap_or(1)
+    })
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct HudVertex {
@@ -4153,6 +4165,11 @@ pub struct HudRenderer {
     cit_glint: Option<cit_glint::CitGlintPass>,
     uniform: wgpu::Buffer,
     buffer: wgpu::Buffer,
+    /// R36H (`HORIZON_HUD_RING=N`): the vertex buffers of the frames before, `buffer` taking the
+    /// oldest each frame, so a frame never writes into one the GPU may still read. Rewriting a
+    /// buffer in use made the Mali-G31's driver copy all of it first (teste 40: 2.5 MiB, at
+    /// times more than a core of copies, the frames' slowest part).
+    spare: Vec<wgpu::Buffer>,
     capacity: u64,
     format: wgpu::TextureFormat,
     coverage: bool,
@@ -4441,7 +4458,8 @@ impl HudRenderer {
             "fs_end_portal",
             None,
         );
-        let capacity = 1 << 16;
+        // Three small buffers in turn take what one large one did (`spare`).
+        let capacity = if hud_ring() > 1 { 1 << 14 } else { 1 << 16 };
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("HUD vertices"),
             size: capacity * std::mem::size_of::<HudVertex>() as u64,
@@ -4472,6 +4490,7 @@ impl HudRenderer {
             cit_glint: None,
             uniform,
             buffer,
+            spare: Vec::new(),
             capacity,
             format,
             coverage,
@@ -4611,6 +4630,22 @@ impl HudRenderer {
         patches: &[crate::font::Patch],
     ) {
         if let Some(texture) = &self.atlas_texture {
+            // R36H raio-x (`HORIZON_LOG_ATLAS_PATCHES=1`): each write into the shared atlas made
+            // the Mali-G31's driver copy all of it (64 MiB) while the GPU still read it (teste 41).
+            static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if !patches.is_empty()
+                && *LOG.get_or_init(|| std::env::var_os("HORIZON_LOG_ATLAS_PATCHES").is_some())
+            {
+                let pixels: u64 = patches.iter().map(|p| u64::from(p.width) * u64::from(p.height)).sum();
+                log::info!(
+                    "HUD atlas: {} patches, {pixels} px, first {}x{} at {},{}",
+                    patches.len(),
+                    patches[0].width,
+                    patches[0].height,
+                    patches[0].x,
+                    patches[0].y
+                );
+            }
             for p in patches {
                 if p.x.saturating_add(p.width) <= texture.width()
                     && p.y.saturating_add(p.height) <= texture.height()
@@ -4653,14 +4688,25 @@ impl HudRenderer {
         }
         self.prepare_font_groups(device);
         let count = batch.vertices.len() as u64;
-        if count > self.capacity {
-            self.capacity = count.next_power_of_two();
-            self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        let make = |capacity: u64| {
+            device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("HUD vertices"),
-                size: self.capacity * std::mem::size_of::<HudVertex>() as u64,
+                size: capacity * std::mem::size_of::<HudVertex>() as u64,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            });
+            })
+        };
+        if count > self.capacity {
+            self.capacity = count.next_power_of_two();
+            self.buffer = make(self.capacity);
+            self.spare.clear();
+        } else if hud_ring() > 1 {
+            let next = if self.spare.len() + 1 >= hud_ring() {
+                self.spare.remove(0)
+            } else {
+                make(self.capacity)
+            };
+            self.spare.push(std::mem::replace(&mut self.buffer, next));
         }
         uploads.buffer(
             encoder,

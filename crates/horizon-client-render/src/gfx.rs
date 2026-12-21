@@ -302,6 +302,10 @@ pub use particle_expand::{ParticleQuad, ParticleQuads};
 mod section_fade;
 #[cfg(test)]
 mod sprite_arrays_tests;
+#[cfg(all(test, not(target_os = "macos")))]
+mod gl_gpu_time_tests;
+#[cfg(test)]
+mod terrain_lite_tests;
 mod terrain_model;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod test_gpu;
@@ -402,8 +406,36 @@ fn translucent_pulled(info: &wgpu::AdapterInfo, multi_draw: bool, flat_page_grou
 /// opaque and cutout passes. Metal is just the API on a Mac — Intel and AMD
 /// Macs use it too, with no tiled-memory discard penalty. Metal reports no PCI
 /// vendor, so the name is what tells Apple's GPUs apart.
+///
+/// `HORIZON_TERRAIN_SPLIT=1` asks for the two passes anywhere, for a tiled GPU outside Metal
+/// (a Mali drops hidden pixels only from draws that never discard).
 fn tiled_solid_gpu(info: &wgpu::AdapterInfo) -> bool {
-    info.backend == wgpu::Backend::Metal && info.name.starts_with("Apple")
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    (info.backend == wgpu::Backend::Metal && info.name.starts_with("Apple"))
+        || *ASKED.get_or_init(|| asked_for("HORIZON_TERRAIN_SPLIT"))
+}
+
+/// Whether an environment switch is on (`=1`).
+fn asked_for(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| v == "1")
+}
+
+/// The entries of terrain.wgsl's lightest shaders for a section pipeline's own ones, where
+/// there are any: vertices read as attributes, seen from outside a mirror.
+fn lite_entries(vertex: &str, fragment: &str) -> Option<(&'static str, &'static str)> {
+    let vertex = match vertex {
+        "vs_terrain" => "vs_lite",
+        "vs_terrain_opaque" => "vs_lite_opaque",
+        "vs_terrain_cutout" => "vs_lite_cutout",
+        _ => return None,
+    };
+    let fragment = match fragment {
+        "fs_solid" => "fs_lite",
+        "fs_opaque" => "fs_lite_opaque",
+        "fs_translucent" => "fs_lite_translucent",
+        _ => return None,
+    };
+    Some((vertex, fragment))
 }
 
 /// The vertices flat draws bind for a call's page key: a page of the section arena, or of
@@ -774,6 +806,7 @@ use crate::render_slots as native_render;
 mod native_shadow;
 mod native_sky;
 mod occlusion;
+mod uniform_origins;
 mod oit;
 mod oit_features;
 pub(crate) mod output;
@@ -1936,6 +1969,8 @@ pub struct Renderer {
     /// `solid` split in two passes for the world pass (terrain.wgsl's `opaque_quad`).
     solid_opaque: SolidPipeline,
     solid_cutout: SolidPipeline,
+    /// The two solid passes without a vertex buffer of origins (`HORIZON_TERRAIN_UBO=1`).
+    uniform_origins: Option<uniform_origins::UniformOrigins>,
     translucent: wgpu::RenderPipeline,
     /// Flat section draws (`flat`), where multi-draw is emulated.
     flat: Option<flat::Flat>,
@@ -2134,6 +2169,10 @@ pub struct Renderer {
     hand_group: wgpu::BindGroup,
     hand_globals: wgpu::Buffer,
     entity_buffer: wgpu::Buffer,
+    /// R36H (`HORIZON_ENTITY_RING=N`): the entity vertex buffers of the frames before,
+    /// `entity_buffer` taking the oldest each frame, so a frame never writes into one the GPU
+    /// may still read: the Mali-G31's driver copied all of it first (teste 41, 704 KiB).
+    entity_spare: Vec<wgpu::Buffer>,
     entity_capacity: u64,
     static_entity_sections: HashMap<[i32; 3], GpuStaticEntitySection>,
     static_entity_indices: wgpu::Buffer,
@@ -2521,6 +2560,18 @@ pub struct Renderer {
 /// arrays (terrain.wgsl's `sprite`); a GPU with fewer layers per array gets a
 /// smaller split ([`layer_split`]).
 pub(crate) const SPRITE_SPLIT: u32 = 2048;
+
+/// How many entity vertex buffers take turns (`HORIZON_ENTITY_RING`, 1 when unset: one buffer).
+fn entity_ring() -> usize {
+    static RING: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *RING.get_or_init(|| {
+        std::env::var("HORIZON_ENTITY_RING")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n| (1..=8).contains(n))
+            .unwrap_or(1)
+    })
+}
 /// A smaller split from `HORIZON_SPRITE_SPLIT` (dev only: vanilla's sprites
 /// drawn from several arrays must look the same).
 fn requested_split() -> Option<u32> {
@@ -3456,6 +3507,13 @@ impl Renderer {
             sprite_constants[1],
             ("HDR_LIGHTING", 0.0),
         ];
+        let terrain_lite = asked_for("HORIZON_TERRAIN_LITE");
+        if terrain_lite || asked_for("HORIZON_TERRAIN_SPLIT") {
+            log::info!(
+                "Horizon renderer: light terrain shaders {terrain_lite}, solid terrain in two passes {}",
+                tiled_solid_gpu(&adapter.get_info())
+            );
+        }
         // `hud`: the debug crosshair, drawn with the HUD in the overlays' format, with its
         // coverage or without.
         let pipeline_with = |constants: &[(&str, f64)],
@@ -3471,6 +3529,11 @@ impl Renderer {
                              blend: Option<wgpu::BlendState>,
                              hud: Option<bool>,
                              samples: u32| {
+            // Without HDR output and multisampling, which the lightest shaders don't draw.
+            let lite = (terrain_lite && samples == 1 && hdr_output.is_none())
+                .then(|| lite_entries(vertex, fragment))
+                .flatten();
+            let (vertex, fragment) = lite.unwrap_or((vertex, fragment));
             let mut constants = constants.to_vec();
             // The debug crosshair draws with the HUD, in gamma.
             constants.extend(linear_blend::frame_constants(
@@ -3650,6 +3713,33 @@ impl Renderer {
             &terrain_buffers,
             wgpu::Face::Back,
         );
+        let uniform_origins = (uniform_origins::wanted()
+            && terrain_lite
+            && hdr_output.is_none()
+            && tiled_solid_gpu(&adapter.get_info()))
+        .then(|| {
+            uniform_origins::UniformOrigins::new(
+                &device,
+                &bindings,
+                |layout, label, vertex, fragment| {
+                    pipeline_with(
+                        &plain_constants,
+                        layout,
+                        label,
+                        vertex,
+                        fragment,
+                        &terrain_buffers[..1],
+                        tri,
+                        Some(wgpu::Face::Back),
+                        true,
+                        true,
+                        None,
+                        None,
+                        1,
+                    )
+                },
+            )
+        });
         // The water mirror's camera sees the world from the other side of the plane, and a
         // mirrored world view's picture is flipped (`world_views::Flipped`): each turns the
         // winding round, so their terrain culls the front.
@@ -4200,6 +4290,7 @@ impl Renderer {
             size: instance_capacity * 16,
             usage: wgpu::BufferUsages::VERTEX
                 | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::UNIFORM
                 | wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
@@ -5478,7 +5569,15 @@ impl Renderer {
         let depth = Self::depth(&device, &config);
         let world_post = world_post::Post::new(&device, frame_format);
         let uploads = upload::Uploads::new(&device);
-        let section_uploads = upload::Uploads::with_chunk(&device, SECTION_UPLOAD_CHUNK);
+        // `HORIZON_SECTION_STAGING_MIB=1`: smaller buffers, as much memory kept in more of them,
+        // for a driver that takes long to make one (a Mali-G31: 30 to 50 ms for 4 MiB, in the
+        // middle of play whenever the kept ones are all in use).
+        let section_chunk = std::env::var("HORIZON_SECTION_STAGING_MIB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(SECTION_UPLOAD_CHUNK, |mib| mib.clamp(1, 4) << 20);
+        let section_uploads = upload::Uploads::with_chunk(&device, section_chunk)
+            .keeping((2 * SECTION_UPLOAD_CHUNK / section_chunk) as usize);
         let stars = stars::Stars::new(&device, (frame_format, linear_light));
         let custom_sky = custom_sky::CustomSky::new(&device, (frame_format, linear_light));
         let entity_outline = entity_outline::EntityOutline::new(
@@ -5554,6 +5653,7 @@ impl Renderer {
             solid,
             solid_opaque,
             solid_cutout,
+            uniform_origins,
             translucent,
             flat_on: flat.is_some(),
             packed_quads,
@@ -5680,6 +5780,7 @@ impl Renderer {
             hand_group,
             hand_globals,
             entity_buffer,
+            entity_spare: Vec::new(),
             entity_capacity,
             static_entity_sections: HashMap::default(),
             static_entity_indices,
@@ -7457,6 +7558,11 @@ impl Renderer {
     /// alone: the world stays, and every buffer it fills again keeps its room.
     pub fn release_world_memory(&mut self, layout: crate::chunk::ColumnLayout) {
         self.clear_sections(layout);
+        self.graveyard.add(self.arena.release_kept());
+        if let Some(arena) = &mut self.translucent_arena {
+            self.graveyard.add(arena.release_kept());
+        }
+        self.graveyard.add(self.sorted_indices.release_kept());
         // `Occlusion::clear` parks the graph it dropped in `spare`, and `shrink_to_fit`
         // leaves that and the queue at the peak view's size: a world that left has
         // neither. `clear_sections` replaces it this way only on a layout change.
@@ -7520,7 +7626,7 @@ impl Renderer {
                 &self.device,
                 "Section origins",
                 instance_capacity * 16,
-                vertex_usage,
+                vertex_usage | wgpu::BufferUsages::UNIFORM,
             )
         {
             self.instances = buffer;
@@ -7550,6 +7656,7 @@ impl Renderer {
             )
         {
             self.entity_buffer = buffer;
+            self.entity_spare.clear();
             self.entity_capacity = entity_capacity;
         }
         let debug_line_capacity = 4096;
@@ -10916,6 +11023,7 @@ impl Renderer {
             let capacity = (instances as u64).next_power_of_two();
             let usage = wgpu::BufferUsages::VERTEX
                 | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::UNIFORM
                 | wgpu::BufferUsages::STORAGE;
             let made = frame_targets::buffer(&self.device, "Section origins", capacity * 16, usage);
             let Some(buffer) = made else {
@@ -11003,6 +11111,9 @@ impl Renderer {
                 0,
                 bytemuck::cast_slice(&self.origins),
             );
+        }
+        if let Some(by_index) = &mut self.uniform_origins {
+            by_index.bind(&self.device, &self.instances);
         }
         // `[displacement]`: the visible sections' solid quads, nearest first, for its grid to
         // take those it reaches.
@@ -11178,6 +11289,7 @@ impl Renderer {
                     continue;
                 }
                 let parts = parts(fade_code(s, &v.key) != 0);
+                let bridge = uniform_origins::bridge();
                 // Each part's (group, first draw, draws).
                 let mut runs = [(0, 0, 0); 2];
                 for (run, &(group, part)) in runs.iter_mut().zip(parts) {
@@ -11185,6 +11297,12 @@ impl Renderer {
                     facing_runs_from(&s.sides, eye, mirror_low, v.origin, part, |first, quads| {
                         indices += quads * 6;
                         let base = s.solid_base() + first * 4;
+                        if bridge > 0
+                            && let Some(last) = draws[start..].last_mut()
+                            && uniform_origins::join(last, base, quads, bridge)
+                        {
+                            return;
+                        }
                         draws.push([quads * 6, instances, 0, base, i as u32]);
                         pages.push((s.page, None));
                     });
@@ -12194,6 +12312,19 @@ impl Renderer {
             };
             self.entity_capacity = capacity;
             self.entity_buffer = buffer;
+            self.entity_spare.clear();
+        } else if entity_ring() > 1 {
+            // The whole buffer is written again this frame (posed models, entities, particles).
+            let next = if self.entity_spare.len() + 1 >= entity_ring() {
+                Some(self.entity_spare.remove(0))
+            } else {
+                let size = self.entity_capacity * std::mem::size_of::<Vertex>() as u64;
+                frame_targets::buffer(&self.device, "Entity vertices", size, self.entity_usage())
+            };
+            if let Some(next) = next {
+                let used = std::mem::replace(&mut self.entity_buffer, next);
+                self.entity_spare.push(used);
+            }
         }
         // The pass binds the whole entity buffer and its records as storage. Past the device's
         // limits that is a validation error, so the batch writes the room this frame instead.
@@ -14003,15 +14134,29 @@ impl Renderer {
                     // and phase 2's lists with quads for it.
                     let (opaque, cutout) = (opaque_end as u32, cutout_start as u32);
                     type Draws = std::ops::Range<u32>;
+                    // Plain frames alone: nothing else takes the second bind group.
+                    let by_index = self
+                        .uniform_origins
+                        .as_ref()
+                        .filter(|_| {
+                            split_solid
+                                && material.is_none()
+                                && !hdr
+                                && cull.is_none()
+                                && !gpu_frame
+                                && self.flat.is_none()
+                                && self.look_groups.is_none()
+                        })
+                        .and_then(|o| Some((o, o.group(listed)?)));
                     let passes: &[(&wgpu::RenderPipeline, Draws, Draws)] = match material {
                         None if split_solid => &[
                             (
-                                self.solid_opaque.get(hdr),
+                                by_index.map_or(self.solid_opaque.get(hdr), |(o, _)| &o.opaque),
                                 0..opaque,
                                 phase1_draws..phase2_cutout,
                             ),
                             (
-                                self.solid_cutout.get(hdr),
+                                by_index.map_or(self.solid_cutout.get(hdr), |(o, _)| &o.cutout),
                                 cutout..phase1_draws,
                                 phase2_cutout..solid_draws,
                             ),
@@ -14027,7 +14172,10 @@ impl Renderer {
                     // The solid pipelines, a native material's too, read the page themselves.
                     let pulled = self.flat.is_some();
                     pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.set_vertex_buffer(1, self.instances.slice(..));
+                    match by_index {
+                        Some((_, group)) => pass.set_bind_group(1, group, &[]),
+                        None => pass.set_vertex_buffer(1, self.instances.slice(..)),
+                    }
                     pass.stage(self.own_timing.as_mut(), "solid terrain");
                     match cull {
                         Some(cull) => {
@@ -14128,6 +14276,10 @@ impl Renderer {
                                         pulled,
                                     );
                                 }
+                            }
+                            // For whatever draws sections later in this pass.
+                            if by_index.is_some() {
+                                pass.set_vertex_buffer(1, self.instances.slice(..));
                             }
                             // As cull.rs's arm: the boxes against phase 1's depth, then
                             // phase 2 and the CPU's draws in a pass that loads both targets.
@@ -15787,7 +15939,9 @@ impl Renderer {
             && !first_frame
             && !reconfigure
             && self.hdr_marker.is_none()
-            && (surface_frame.is_none() || self.config.present_mode != wgpu::PresentMode::Fifo)
+            && (surface_frame.is_none()
+                || self.config.present_mode != wgpu::PresentMode::Fifo
+                || submit::vsync_too())
         {
             let offscreen = surface_frame.is_none();
             // Occlusion culling's results, GPU culling's statistics and a shader pack's centre
@@ -15881,6 +16035,8 @@ impl Renderer {
         if let Some(timer) = &mut self.gpu_timer {
             timer.submitted(&self.queue);
             timer.collect(&self.device, &mut self.gpu_times);
+        } else {
+            gl_frame_times(&mut self.gpu_times);
         }
         self.pack_timing_submitted();
         if let Some(timer) = &mut self.own_timing {
@@ -20314,4 +20470,13 @@ mod pack_loading_tests {
         }
         assert!(retired.handles.is_empty());
     }
+}
+
+/// Frame times the GL backend measured (`WGPU_GLES_GPU_TIME`), where the frame timer has no
+/// timestamp queries: on GL those wait for the GPU when read back.
+fn gl_frame_times(out: &mut Vec<f32>) {
+    #[cfg(not(any(target_os = "macos", target_family = "wasm")))]
+    wgpu_hal::gles::take_frame_times(out);
+    #[cfg(any(target_os = "macos", target_family = "wasm"))]
+    let _ = out;
 }

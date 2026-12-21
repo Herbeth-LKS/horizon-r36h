@@ -40,6 +40,35 @@ for f in $GOVS; do
   OLD="$OLD $f=$(cat "$f")"
   echo performance | $ESUDO tee "$f" >/dev/null 2>&1
 done
+# Memória (DDR) travada em 786 MHz enquanto o jogo roda: a etapa mais pesada da GPU espera pela
+# memória (teste 35: a GPU 15% mais rápida não ganhou nada). 786 MHz é a frequência mais alta da
+# tabela do próprio console (dmc-opp-table, com a voltagem do fabricante); a regra do sistema pode
+# deixá-la em 528. Volta ao que era ao sair. MEMORIA_786=0 deixa como estava.
+DMC=/sys/class/devfreq/dmc
+memoria_mhz() { local f; read -r f < "$DMC/cur_freq" 2>/dev/null; echo $(( ${f:-0} / 1000000 )); }
+if [ -d "$DMC" ]; then
+  OLD="$DMC/min_freq=$(cat "$DMC/min_freq" 2>/dev/null) $DMC/max_freq=$(cat "$DMC/max_freq" 2>/dev/null) $OLD"
+  echo "memória: tabela $(cat "$DMC/available_frequencies" 2>/dev/null), governor $(cat "$DMC/governor" 2>/dev/null), mín $(cat "$DMC/min_freq" 2>/dev/null) máx $(cat "$DMC/max_freq" 2>/dev/null), agora $(memoria_mhz) MHz, status $(cat "$DMC/system_status" 2>/dev/null)"
+fi
+travar_memoria() {
+  [ -d "$DMC" ] || return 0
+  if ! grep -qw 786000000 "$DMC/available_frequencies" 2>/dev/null; then
+    echo "memória: 786 MHz não está na tabela; fica como está"
+    return 0
+  fi
+  echo 786000000 | $ESUDO tee "$DMC/max_freq" >/dev/null 2>&1
+  echo 786000000 | $ESUDO tee "$DMC/min_freq" >/dev/null 2>&1
+  sleep 1
+  echo "memória: travada em 786 MHz; agora $(memoria_mhz) MHz"
+}
+soltar_memoria() {
+  [ -d "$DMC" ] || return 0
+  for p in $OLD; do
+    case "$p" in "$DMC"/m*_freq=*) echo "${p#*=}" | $ESUDO tee "${p%%=*}" >/dev/null 2>&1 ;; esac
+  done
+  sleep 1
+  echo "memória: como o sistema deixa; agora $(memoria_mhz) MHz"
+}
 # Swap: o jogo precisa de ~900 MB (RAM + zram) e o console tem 1 GB. O dArkOSen liga um zram no
 # boot, mas às vezes ele não está ativo (teste 21: swap 0 e o jogo morreu por falta de memória ao
 # criar um mundo). Sem swap ativo, liga o zram do próprio sistema (zram_autostart.sh) ou um igual.
@@ -75,7 +104,10 @@ export HORIZON_HOME="$GAMEDIR/home"
 export HORIZON_GRAPHICS_API=opengl
 export WINIT_KMS=1
 export HORIZON_ATLAS_MAX=4096
-export HORIZON_SUBMIT_THREAD=0
+export HORIZON_SUBMIT_THREAD=1
+export WGPU_KMS_PRESENT=fence-direct:5 WGPU_GLES_SKIP_REPEATS=1
+export WGPU_GLES_BUSY_COPY=$(head -n1 "$GAMEDIR/copia.txt" 2>/dev/null | grep -xE "compute|finish" || echo finish)
+export HORIZON_SECTION_STAGING_MIB=1
 export WGPU_GLES_UPLOAD_FINISH=nomap
 export WGPU_GLES_TRACE=0
 export RUST_BACKTRACE=1
@@ -86,14 +118,11 @@ export WGPU_GLES_STATS=10
 export HORIZON_HUD_ANIMATE=off
 
 # nome | variáveis | argumentos extras | ajustes em game/horizon-graphics.txt (chave:valor,...)
-# Rodada 5 (investigação): onde vai o tempo de cada quadro.
-#   gpu-tempo: espera a GPU terminar antes de mostrar o quadro, para medir o tempo só dela
-#   thread-envio: envia os comandos e mostra os quadros por outra thread, para CPU e GPU
-#     trabalharem ao mesmo tempo (antes travava a Mali; a causa do travamento já foi corrigida)
+# Rodada 15 (build 31): o jogo como no Horizon.sh (interface em 3 buffers), com os vértices dos
+# mobs num buffer só e em 3 que se revezam (HORIZON_ENTITY_RING=3).
 CONFIGS=(
-  "base|||"
-  "gpu-tempo|WGPU_GLES_FINISH_BEFORE_SWAP=1||"
-  "thread-envio|HORIZON_SUBMIT_THREAD=1||"
+  "mobs-buffer-unico|HORIZON_TERRAIN_LITE=1 HORIZON_TERRAIN_SPLIT=1 HORIZON_TERRAIN_UBO=1 HORIZON_TERRAIN_BRIDGE=48 HORIZON_TERRAIN_MERGE=1 HORIZON_HUD_RING=3 WGPU_GLES_GPU_TIME=10 WGPU_GLES_MEDIUMP_VARYINGS=vs_lite,vs_lite_opaque,vs_lite_cutout,vs_lite_opaque_indexed,vs_lite_cutout_indexed,fs_lite_opaque,fs_lite,fs_lite_translucent MEMORIA_786=1||"
+  "mobs-rodizio|HORIZON_TERRAIN_LITE=1 HORIZON_TERRAIN_SPLIT=1 HORIZON_TERRAIN_UBO=1 HORIZON_TERRAIN_BRIDGE=48 HORIZON_TERRAIN_MERGE=1 HORIZON_HUD_RING=3 WGPU_GLES_GPU_TIME=10 WGPU_GLES_MEDIUMP_VARYINGS=vs_lite,vs_lite_opaque,vs_lite_cutout,vs_lite_opaque_indexed,vs_lite_cutout_indexed,fs_lite_opaque,fs_lite,fs_lite_translucent HORIZON_ENTITY_RING=3 MEMORIA_786=1||"
 )
 GFX="$GAMEDIR/game/horizon-graphics.txt"
 OPTS="$GAMEDIR/game/options.txt"
@@ -121,6 +150,8 @@ for C in "${CONFIGS[@]}"; do
     rd3) EXTRA="$EXTRA --render-distance 3" ;;
     *) EXTRA="$EXTRA --render-distance 4" ;;
   esac
+  if [[ " $VARS " == *" MEMORIA_786=1 "* ]]; then M=$(travar_memoria); else M=$(soltar_memoria); fi
+  echo "$NOME: $M" >> "$OUT/resultado.txt"
   msg "Benchmark $N de ${#CONFIGS[@]}: $NOME (uns 5 minutos; SELECT+START interrompe)"
   BEFORE=$(ls "$GAMEDIR/game/benchmarks/" 2>/dev/null)
   # shellcheck disable=SC2086
@@ -139,6 +170,7 @@ for C in "${CONFIGS[@]}"; do
     CPU=$(( (${UT:-0} + ${ST:-0}) / HZ ))
     if [ "$CPU" = "$LAST" ]; then PARADO=$((PARADO + 1)); else PARADO=0; fi
     LAST=$CPU
+    MEM_VISTAS="$MEM_VISTAS $(memoria_mhz)"
     if [ "$PARADO" -ge 10 ]; then R="travou"; kill -9 "$PID"; fi
     if [ $(( $(date +%s) - T0 )) -ge 900 ]; then R="tempo esgotado"; kill -9 "$PID"; fi
   done
@@ -148,7 +180,8 @@ for C in "${CONFIGS[@]}"; do
   NOVO=$(comm -13 <(echo "$BEFORE") <(ls "$GAMEDIR/game/benchmarks/" 2>/dev/null) | tail -n1)
   [ -n "$NOVO" ] && cp "$GAMEDIR/game/benchmarks/$NOVO" "$OUT/$NOME.json"
   [ -z "$R" ] && { if [ -n "$NOVO" ]; then R="terminou"; else R="saiu sem relatório (código $RC)"; fi; }
-  echo "$NOME: $R em $(( $(date +%s) - T0 )) s" >> "$OUT/resultado.txt"
+  echo "$NOME: $R em $(( $(date +%s) - T0 )) s; memória durante (MHz):$(echo $MEM_VISTAS | tr ' ' '\n' | sort -n | uniq -c | awk '{printf " %s=%sx", $2, $1}')" >> "$OUT/resultado.txt"
+  MEM_VISTAS=""
   sync
   # SELECT+START (gptokeyb mata o jogo: código 137 sem ter travado) interrompe a série.
   if [ "$RC" = 137 ] && [ -z "$NOVO" ] && [ "$R" != "travou" ] && [ "$R" != "tempo esgotado" ]; then

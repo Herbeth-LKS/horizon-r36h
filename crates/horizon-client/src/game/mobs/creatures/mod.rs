@@ -1592,7 +1592,15 @@ impl Game<'_> {
         climbing.clear();
         {
             let w = self.mob_world_base(&[]);
-            climbing.extend(self.mobs.iter().map(|m| m.on_climbable(&w)));
+            let sat_out = activation::sat_out();
+            climbing.extend(self.mobs.iter().map(|m| {
+                if sat_out.contains(&m.id) {
+                    m.on_climbable
+                } else {
+                    m.on_climbable(&w)
+                }
+            }));
+            activation::give_back_sat_out(sat_out);
         }
         for (m, &climbing) in self.mobs.iter_mut().zip(climbing.iter()) {
             m.on_climbable = climbing;

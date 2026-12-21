@@ -68,6 +68,53 @@ pub struct DynamicResolution {
     since_change_ms: f64,
     /// The scale in use, in percent; `None` until the first change (the floor).
     scale: Option<u32>,
+    /// The ceiling and the shares of the target that step down and up, where they are not
+    /// 100%, `DOWN_ABOVE` and `UP_BELOW` (`set_bounds`).
+    bounds: Option<Bounds>,
+}
+
+/// A ceiling below 100% and the shares of the target frame time that step the scale down and
+/// up: on a GPU that must hold its frame rate, the scale steps down before frames miss it, and
+/// never rises past what was chosen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bounds {
+    pub ceiling: u32,
+    pub down_above: f32,
+    pub up_below: f32,
+}
+
+impl Bounds {
+    /// `HORIZON_DYNRES=floor,ceiling[,down%,up%]`, e.g. `35,50,85,70`: the world's scale moves
+    /// between 35% and 50%, down when the GPU's frame passes 85% of the target frame time and up
+    /// when the bigger frame would stay under 70%. Answers the floor and the bounds.
+    pub fn from_env() -> Option<(u32, Bounds)> {
+        static PARSED: std::sync::OnceLock<Option<(u32, Bounds)>> = std::sync::OnceLock::new();
+        *PARSED.get_or_init(|| {
+            let v = std::env::var("HORIZON_DYNRES").ok()?;
+            let parts: Vec<f32> = v.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+            let (&floor, &ceiling) = (parts.first()?, parts.get(1)?);
+            let (floor, ceiling) = (floor as u32, ceiling as u32);
+            if floor == 0 || ceiling < floor {
+                return None;
+            }
+            let down = parts.get(2).copied().unwrap_or(85.0) / 100.0;
+            let up = parts.get(3).copied().unwrap_or(70.0) / 100.0;
+            log::info!(
+                "Horizon: Dynamic Resolution between {floor}% and {ceiling}%, down above {:.0}% \
+                 of the frame, up below {:.0}%",
+                down * 100.0,
+                up * 100.0
+            );
+            Some((
+                floor,
+                Bounds {
+                    ceiling,
+                    down_above: down,
+                    up_below: up,
+                },
+            ))
+        })
+    }
 }
 
 impl DynamicResolution {
@@ -77,13 +124,32 @@ impl DynamicResolution {
 
     /// Back to the floor, with nothing measured (turned off, or the world changed).
     pub fn reset(&mut self) {
+        let bounds = self.bounds;
         *self = Self::new();
+        self.bounds = bounds;
+    }
+
+    /// A ceiling and step shares of their own (`Bounds`); the scale starts at the ceiling.
+    /// Answers whether they were new (the scale changed).
+    pub fn set_bounds(&mut self, bounds: Bounds) -> bool {
+        if self.bounds == Some(bounds) {
+            return false;
+        }
+        self.bounds = Some(bounds);
+        self.scale = Some(bounds.ceiling);
+        true
+    }
+
+    fn ceiling(&self) -> u32 {
+        self.bounds.map_or(100, |b| b.ceiling)
     }
 
     /// The scale in use, in percent, for a Resolution Scale of `floor`: never below it, never
-    /// above 100% unless the floor itself is (then it is the floor).
+    /// above the ceiling (100%) unless the floor itself is (then it is the floor).
     pub fn scale(&self, floor: u32) -> u32 {
-        self.scale.unwrap_or(floor).clamp(floor, floor.max(100))
+        self.scale
+            .unwrap_or(floor)
+            .clamp(floor, floor.max(self.ceiling()))
     }
 
     /// One frame: its GPU time where its timestamps have arrived, and its whole time, in
@@ -123,19 +189,24 @@ impl DynamicResolution {
             self.gpu.clear();
             std::mem::take(&mut self.frame_times)
         };
-        // At or above 100% there is nothing to vary; a change still settling isn't judged yet.
-        if floor >= 100 || self.since_change_ms < active_pace.settle_ms() {
+        // At or above the ceiling there is nothing to vary; a change still settling isn't judged
+        // yet.
+        let ceiling = self.ceiling();
+        let (down_above, up_below) = self
+            .bounds
+            .map_or((DOWN_ABOVE, UP_BELOW), |b| (b.down_above, b.up_below));
+        if floor >= ceiling || self.since_change_ms < active_pace.settle_ms() {
             return None;
         }
         let sample = median(timed);
         let target = 1000.0 / target_fps.max(1) as f32;
         let now = self.scale(floor);
-        let next = if sample > target * DOWN_ABOVE && now > floor {
+        let next = if sample > target * down_above && now > floor {
             now.saturating_sub(active_pace.step()).max(floor)
-        } else if has_gpu && now < 100 {
-            let up = (now + pace.step()).min(100);
+        } else if has_gpu && now < ceiling {
+            let up = (now + pace.step()).min(ceiling);
             let grown = (up as f32 / now as f32).powi(2);
-            if sample * grown < target * UP_BELOW {
+            if sample * grown < target * up_below {
                 up
             } else {
                 now
@@ -287,5 +358,27 @@ mod tests {
         }
         assert!(d.scale(70) < 100);
         assert!(d.scale(70) >= 70);
+    }
+
+    #[test]
+    fn bounds_step_down_before_the_target_and_never_rise_past_the_ceiling() {
+        let bounds = Bounds {
+            ceiling: 50,
+            down_above: 0.85,
+            up_below: 0.70,
+        };
+        let mut d = DynamicResolution::new();
+        d.set_bounds(bounds);
+        assert_eq!(d.scale(35), 50);
+        // 15 ms of a 16.7 ms frame: it still fits, but past 85%, so the scale steps down.
+        run(&mut d, 5_000.0, 15.0, 16.7, 35, Pace::Quick);
+        assert_eq!(d.scale(35), 35);
+        // A light scene: back up, but no further than the ceiling.
+        run(&mut d, 30_000.0, 4.0, 16.7, 35, Pace::Quick);
+        assert_eq!(d.scale(35), 50);
+        d.reset();
+        assert_eq!(d.scale(35), 35, "a reset keeps the bounds and starts at the floor");
+        run(&mut d, 30_000.0, 4.0, 16.7, 35, Pace::Quick);
+        assert_eq!(d.scale(35), 50);
     }
 }

@@ -94,7 +94,7 @@ impl Default for SpawnTicks {
 /// R36H port: ticks from one natural spawning pass to the next (`HORIZON_SPAWN_EVERY`, off at 1,
 /// vanilla's). Mobs come back that much more slowly under the same caps. Only divisors of 400
 /// up to 20: creatures spawn on the ticks that are multiples of 400.
-fn spawn_every() -> i64 {
+pub(super) fn spawn_every() -> i64 {
     static EVERY: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *EVERY.get_or_init(|| {
         let every = std::env::var("HORIZON_SPAWN_EVERY")

@@ -598,6 +598,7 @@ impl super::Device {
                 offset_of_current_mapping: 0,
             })),
             drop_guard: crate::DropGuard::from_option(drop_callback).map(Arc::new),
+            streamed: false,
         }
     }
 
@@ -751,7 +752,9 @@ impl super::Device {
             Cow::Owned(output)
         };
 
-        unsafe { Self::compile_shader(gl, &source, naga_stage, stage.module.label.as_deref()) }
+        let mediump = mediump_varyings(stage.entry_point, naga_stage, &source);
+        let source: &str = mediump.as_deref().unwrap_or(&source);
+        unsafe { Self::compile_shader(gl, source, naga_stage, stage.module.label.as_deref()) }
     }
 
     unsafe fn create_pipeline<'a>(
@@ -977,6 +980,8 @@ impl crate::Device for super::Device {
     ) -> Result<(super::Buffer, wgt::BufferAddress), crate::DeviceError> {
         #[cfg(not(target_family = "wasm"))]
         let _part = super::gl_stats::time(super::gl_stats::Part::Buffers);
+        #[cfg(not(target_family = "wasm"))]
+        let began = std::time::Instant::now();
         let _step = super::gl_trace::step(|| format!("create_buffer {:?} {} bytes {:?}", desc.label, desc.size, desc.usage));
         let target = if desc.usage.contains(wgt::BufferUses::INDEX) {
             glow::ELEMENT_ARRAY_BUFFER
@@ -1005,6 +1010,7 @@ impl crate::Device for super::Device {
                         offset_of_current_mapping: 0,
                     })),
                     drop_guard: None,
+                    streamed: false,
                 },
                 desc.size,
             ));
@@ -1100,6 +1106,16 @@ impl crate::Device for super::Device {
 
         self.counters.buffers.add(1);
         note_allocation("buffer", desc.label, desc.size);
+        // A large one can hold a frame up: the kernel zeroes its pages here.
+        #[cfg(not(target_family = "wasm"))]
+        if began.elapsed().as_millis() >= 5 {
+            log::info!(
+                "GL: buffer {:?} of {} KiB took {} ms to make",
+                desc.label.unwrap_or(""),
+                desc.size >> 10,
+                began.elapsed().as_millis()
+            );
+        }
 
         Ok((
             super::Buffer {
@@ -1112,6 +1128,10 @@ impl crate::Device for super::Device {
                     offset_of_current_mapping: 0,
                 })),
                 drop_guard: None,
+                #[cfg(not(target_family = "wasm"))]
+                streamed: super::gl_busy_copy::is_streamed(desc.label),
+                #[cfg(target_family = "wasm")]
+                streamed: false,
             },
             desc.size,
         ))
@@ -2239,13 +2259,77 @@ unsafe impl Send for super::Device {}
 static ALLOCATED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 fn note_allocation(kind: &str, label: crate::Label, bytes: u64) {
+    // `WGPU_GLES_MEMORY_LOG_KB`: log from this size on (2 MiB when unset).
+    static FROM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let from = *FROM.get_or_init(|| {
+        std::env::var("WGPU_GLES_MEMORY_LOG_KB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(2 << 20, |kb| kb << 10)
+    });
     let total = ALLOCATED.fetch_add(bytes, Ordering::Relaxed) + bytes;
-    if bytes >= 2 << 20 {
+    if bytes >= from {
         log::info!(
-            "GL memory: {kind} {:?} {:.1} MiB (made so far: {} MiB)",
+            "GL memory: {kind} {:?} {:.1} MiB, {} KiB (made so far: {} MiB)",
             label.unwrap_or(""),
             bytes as f64 / f64::from(1 << 20),
+            bytes >> 10,
             total >> 20
         );
     }
+}
+
+/// The entry points whose varyings go at medium precision (`WGPU_GLES_MEDIUMP_VARYINGS`, a
+/// comma-separated list of entry point names). Off by default.
+fn mediump_entry_points() -> &'static [String] {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let names: Vec<String> = std::env::var("WGPU_GLES_MEDIUMP_VARYINGS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .collect();
+        if !names.is_empty() {
+            log::info!("GL: medium precision varyings in {}", names.join(", "));
+        }
+        names
+    })
+}
+
+/// Declares the float varyings between the vertex and fragment stages of the listed entry points
+/// `mediump`. A tiler (Mali) writes each vertex's varyings to memory and reads them back for its
+/// pixels; at medium precision they are half the size, and the vertex work the R36H's GPU is
+/// short of moves half the bytes. GLSL ES 3.00 and later don't need the two stages to agree on
+/// precision (GLSL ES 3.00, 4.5.3), so either stage may be listed alone. Integer (`flat`)
+/// varyings are left alone.
+fn mediump_varyings(entry_point: &str, stage: naga::ShaderStage, source: &str) -> Option<String> {
+    let names = mediump_entry_points();
+    if names.is_empty() || !names.iter().any(|n| n == entry_point) {
+        return None;
+    }
+    let qualifier = match stage {
+        naga::ShaderStage::Vertex => " out ",
+        naga::ShaderStage::Fragment => " in ",
+        _ => return None,
+    };
+    let mut changed = 0;
+    let mut out = String::with_capacity(source.len() + 64);
+    for line in source.lines() {
+        let float = [" vec2 ", " vec3 ", " vec4 ", " float "]
+            .iter()
+            .find(|ty| line.contains(&format!("{}{}", qualifier.trim_end(), ty)));
+        if let Some(ty) = float.filter(|_| {
+            line.contains("_vs2fs_location") && !line.contains("flat ") && !line.contains("mediump")
+        }) {
+            let declared = format!("{}{}", qualifier.trim_end(), ty);
+            out.push_str(&line.replacen(&declared, &format!("{} mediump{}", qualifier.trim_end(), ty), 1));
+            changed += 1;
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    log::debug!("GL: {entry_point}: {changed} varyings at medium precision");
+    (changed > 0).then_some(out)
 }

@@ -702,6 +702,12 @@ impl Game<'_> {
             return;
         }
         self.load_raids();
+        // R36H port: with no raid on, the raiders' look at the villages around them comes as
+        // often as the natural spawning passes (`HORIZON_SPAWN_EVERY`).
+        let every = super::natural_spawning::spawn_every();
+        if every > 1 && self.raiding.raids.map.is_empty() && self.world.game_time % every != 0 {
+            return;
+        }
         self.register_loaded_raiders();
         for id in self.raiding.raids.ids() {
             self.flush_raid_bar(id);
@@ -1439,6 +1445,21 @@ impl Game<'_> {
                 .ui
                 .rules
                 .bool_at(horizon_client::gamerules::vanilla::SPAWN_MONSTERS);
+        // `PatrolSpawner.due` while it only counts down, without the list of village centres it
+        // reads once an attempt is due.
+        if matches!(pass, PatrolPass::Tick) {
+            let patrols = self
+                .ui
+                .rules
+                .bool_at(horizon_client::gamerules::vanilla::SPAWN_PATROLS);
+            if !enemies || !patrols {
+                return;
+            }
+            if self.raiding.patrol.next_tick > 1 {
+                self.raiding.patrol.next_tick -= 1;
+                return;
+            }
+        }
         let mut random = std::mem::replace(
             &mut self.world.random,
             LevelRandom::for_level(LegacyRandom::new(0)),

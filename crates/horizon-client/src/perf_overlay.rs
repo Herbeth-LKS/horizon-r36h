@@ -138,6 +138,12 @@ impl FrameLog {
         };
         let now = Instant::now();
         let since = *self.since.get_or_insert(now);
+        // A long stall on a line of its own, for what the log says around it.
+        if frame_ms > 100.0 {
+            log::info!(
+                "frames: one of {frame_ms:.0} ms (cpu {cpu_ms:.0} gpu {gpu_ms:.0} wait {wait_ms:.0})"
+            );
+        }
         self.frames.push(frame_ms);
         self.cpu += cpu_ms;
         self.gpu += gpu_ms;

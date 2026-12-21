@@ -62,6 +62,8 @@ impl Chunk {
 pub struct Uploads {
     device: wgpu::Device,
     chunk: u64,
+    /// Regular chunks kept warm ([`MAX_IDLE_REGULAR_CHUNKS`] unless `keeping`).
+    keep: usize,
     active_chunks: Vec<Chunk>,
     free_chunks: Vec<Chunk>,
     sender: Mutex<mpsc::Sender<Chunk>>,
@@ -85,6 +87,7 @@ impl Uploads {
         Self {
             device: device.clone(),
             chunk,
+            keep: MAX_IDLE_REGULAR_CHUNKS,
             active_chunks: Vec::new(),
             free_chunks: Vec::new(),
             sender: Mutex::new(sender),
@@ -92,6 +95,11 @@ impl Uploads {
             epoch: 0,
             last_finish_at: Instant::now(),
         }
+    }
+    /// Keeps `count` regular buffers however long they go unused.
+    pub fn keeping(mut self, count: usize) -> Self {
+        self.keep = count.max(MAX_IDLE_REGULAR_CHUNKS);
+        self
     }
     /// Power-of-two capacity for an oversized write, or `self.chunk` for regular writes.
     /// Rounding oversized buffers prevents #2826 (one permanent buffer per frame while a
@@ -196,7 +204,7 @@ impl Uploads {
         while i < self.free_chunks.len() && trimmed.len() < MAX_TRIM_PER_FINISH {
             let chunk = &self.free_chunks[i];
             let oversized = chunk.buffer.size() > self.chunk;
-            if !oversized && regular_count <= MAX_IDLE_REGULAR_CHUNKS {
+            if !oversized && regular_count <= self.keep {
                 i += 1;
                 continue;
             }

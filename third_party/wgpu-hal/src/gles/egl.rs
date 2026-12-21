@@ -638,6 +638,9 @@ impl Inner {
                 }
             };
 
+            // R36H port, for tests: OpenGL ES as on the console, where a PC's driver has both.
+            let supports_opengl =
+                supports_opengl && std::env::var("WGPU_GLES_FORCE_ES").as_deref() != Ok("1");
             let result = if supports_opengl {
                 create_context(khronos_egl::OPENGL_API, &gl_context_attributes).or_else(
                     |gl_error| {
@@ -1258,6 +1261,23 @@ impl Surface {
         if let (Some(kms_sc), Some(kms)) = (&sc.kms, &self.wsi.kms) {
             kms.before_swap(&mut kms_sc.lock());
         }
+        // Frames of our own, shown behind a GPU fence instead of through `eglSwapBuffers`.
+        #[cfg(target_os = "linux")]
+        if let (Some(kms_sc), Some(kms), Some(images)) =
+            (&sc.kms, &self.wsi.kms, super::gbm_kms::fenced::wanted())
+        {
+            let mut kms_sc = kms_sc.lock();
+            if kms_sc.fenced.is_some() || !kms_sc.fenced_tried {
+                self.egl.make_current();
+                let result = self.present_fenced(&gl, sc, &mut kms_sc, kms, images);
+                self.egl.unmake_current();
+                if let Some(result) = result {
+                    drop(present_timer);
+                    super::gl_stats::frame();
+                    return result;
+                }
+            }
+        }
         let blit_timer = super::gl_stats::time(super::gl_stats::Part::Blit);
 
         self.egl
@@ -1383,6 +1403,59 @@ impl Surface {
         super::gl_stats::frame();
 
         Ok(())
+    }
+
+    /// Presents through `gbm_kms::fenced`; `None` when the driver cannot, and the frame is to go
+    /// through `eglSwapBuffers`. The context is current.
+    #[cfg(target_os = "linux")]
+    fn present_fenced(
+        &self,
+        gl: &glow::Context,
+        sc: &Swapchain,
+        kms_sc: &mut super::gbm_kms::KmsSwapchain,
+        kms: &Arc<super::gbm_kms::KmsDisplay>,
+        images: super::gbm_kms::fenced::Wanted,
+    ) -> Option<Result<(), crate::SurfaceError>> {
+        if !kms_sc.fenced_tried {
+            kms_sc.fenced_tried = true;
+            let get = |name: &str| self.egl.instance.get_proc_address(name);
+            let made = super::gbm_kms::fenced::Fenced::new(
+                kms,
+                kms_sc,
+                gl,
+                self.egl.display.as_ptr(),
+                &get,
+                images,
+            );
+            match made {
+                Ok(fenced) => kms_sc.fenced = Some(fenced),
+                Err(e) => log::warn!("KMS: no fenced presentation, eglSwapBuffers instead: {e}"),
+            }
+        }
+        let fenced = kms_sc.fenced.as_ref()?;
+        let (w, h) = (sc.extent.width as i32, sc.extent.height as i32);
+        let result = fenced.present(gl, |target| unsafe {
+            let _blit = super::gl_stats::time(super::gl_stats::Part::Blit);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.color_mask(true, true, true, true);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(sc.framebuffer));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(target));
+            if !matches!(self.srgb_kind, SrgbFrameBufferKind::None) {
+                gl.disable(glow::FRAMEBUFFER_SRGB);
+            }
+            // Not flipped as the window's blit is: an image's first row is the screen's top one,
+            // as wgpu's textures are.
+            gl.blit_framebuffer(0, 0, w, h, 0, 0, w, h, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+            if !matches!(self.srgb_kind, SrgbFrameBufferKind::None) {
+                gl.enable(glow::FRAMEBUFFER_SRGB);
+            }
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+        });
+        Some(result.map_err(|e| {
+            log::error!("KMS present failed: {e}");
+            crate::SurfaceError::Other("no image to draw the frame to")
+        }))
     }
 
     unsafe fn unconfigure_impl(
@@ -1694,6 +1767,10 @@ impl crate::Surface for Surface {
     unsafe fn unconfigure(&self, device: &super::Device) {
         let _step = super::gl_trace::step(|| String::from("unconfigure surface (eglDestroySurface + GBM surface)"));
         if let Some((surface, wl_window, _kms_slot)) = unsafe { self.unconfigure_impl(device) } {
+            #[cfg(target_os = "linux")]
+            if let Some(fenced) = _kms_slot.as_ref().and_then(|sc| sc.lock().fenced.take()) {
+                fenced.destroy(&device.shared.context.lock());
+            }
             self.egl
                 .instance
                 .destroy_surface(self.egl.display, surface)
@@ -1723,10 +1800,20 @@ impl crate::Surface for Surface {
         let sc = swapchain.as_ref().ok_or(crate::SurfaceError::Other(
             "Surface has no swap-chain configured",
         ))?;
+        let renderbuffer = sc.renderbuffer;
+        // The screen's own image, with `fence-direct`.
+        #[cfg(target_os = "linux")]
+        let renderbuffer = match &sc.kms {
+            Some(kms) if sc.format.remove_srgb_suffix() == sc.format => kms
+                .lock()
+                .fenced
+                .as_ref()
+                .and_then(|f| f.acquire())
+                .unwrap_or(renderbuffer),
+            _ => renderbuffer,
+        };
         let texture = super::Texture {
-            inner: super::TextureInner::Renderbuffer {
-                raw: sc.renderbuffer,
-            },
+            inner: super::TextureInner::Renderbuffer { raw: renderbuffer },
             drop_guard: None,
             array_layer_count: 1,
             mip_level_count: 1,
@@ -1743,5 +1830,12 @@ impl crate::Surface for Surface {
             suboptimal: false,
         })
     }
-    unsafe fn discard_texture(&self, _texture: super::Texture) {}
+    unsafe fn discard_texture(&self, _texture: super::Texture) {
+        #[cfg(target_os = "linux")]
+        if let Some(kms) = self.swapchain.read().as_ref().and_then(|sc| sc.kms.as_ref()) {
+            if let Some(fenced) = &kms.lock().fenced {
+                fenced.discard();
+            }
+        }
+    }
 }

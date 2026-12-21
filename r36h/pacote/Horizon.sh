@@ -62,6 +62,36 @@ for f in $GOVS; do
   OLD="$OLD $f=$(cat "$f")"
   echo performance | $ESUDO tee "$f" >/dev/null 2>&1
 done
+# Memória (DDR) travada em 786 MHz enquanto o jogo roda: a etapa mais pesada da GPU espera pela
+# memória (teste 35: a GPU 15% mais rápida não ganhou nada). 786 MHz é a frequência mais alta da
+# tabela do próprio console (dmc-opp-table, com a voltagem do fabricante); a regra do sistema pode
+# deixá-la em 528. Volta ao que era ao sair. MEMORIA_786=0 deixa como estava.
+DMC=/sys/class/devfreq/dmc
+memoria_mhz() { local f; read -r f < "$DMC/cur_freq" 2>/dev/null; echo $(( ${f:-0} / 1000000 )); }
+if [ -d "$DMC" ]; then
+  OLD="$DMC/min_freq=$(cat "$DMC/min_freq" 2>/dev/null) $DMC/max_freq=$(cat "$DMC/max_freq" 2>/dev/null) $OLD"
+  echo "memória: tabela $(cat "$DMC/available_frequencies" 2>/dev/null), governor $(cat "$DMC/governor" 2>/dev/null), mín $(cat "$DMC/min_freq" 2>/dev/null) máx $(cat "$DMC/max_freq" 2>/dev/null), agora $(memoria_mhz) MHz, status $(cat "$DMC/system_status" 2>/dev/null)"
+fi
+travar_memoria() {
+  [ -d "$DMC" ] || return 0
+  if ! grep -qw 786000000 "$DMC/available_frequencies" 2>/dev/null; then
+    echo "memória: 786 MHz não está na tabela; fica como está"
+    return 0
+  fi
+  echo 786000000 | $ESUDO tee "$DMC/max_freq" >/dev/null 2>&1
+  echo 786000000 | $ESUDO tee "$DMC/min_freq" >/dev/null 2>&1
+  sleep 1
+  echo "memória: travada em 786 MHz; agora $(memoria_mhz) MHz"
+}
+soltar_memoria() {
+  [ -d "$DMC" ] || return 0
+  for p in $OLD; do
+    case "$p" in "$DMC"/m*_freq=*) echo "${p#*=}" | $ESUDO tee "${p%%=*}" >/dev/null 2>&1 ;; esac
+  done
+  sleep 1
+  echo "memória: como o sistema deixa; agora $(memoria_mhz) MHz"
+}
+[ "${MEMORIA_786:-1}" = 1 ] && travar_memoria
 # Mais zram: com o jogo perto de 700 MB, o kernel sem isso descarta o código do próprio jogo
 # (lido de novo do cartão a cada uso) em vez de comprimir memória parada.
 # Swap: o jogo precisa de ~900 MB (RAM + zram) e o console tem 1 GB. O dArkOSen liga um zram no
@@ -132,9 +162,15 @@ export HORIZON_MOB_STATE_REUSE=1
 # memória: o original de 24 MB era decodificado e enviado de novo a cada renascimento e parava o
 # jogo por mais de 1 s (teste 23). Sem a linha, volta ao original.
 export HORIZON_PANORAMA_MAX=512
-# Procura de mobs novos: 1 = a cada tick, como no jogo original. 4 = a cada 4 ticks, mais leve,
-# mas os mobs demoram mais para reaparecer.
-export HORIZON_SPAWN_EVERY=1
+# Procura de mobs novos (e de raides, sem raide ativa): 4 = a cada 4 ticks, mais leve, mas os mobs
+# demoram mais para reaparecer. 1 = a cada tick, como no jogo original.
+export HORIZON_SPAWN_EVERY=4
+# Som com buffer de ~93 ms desde o início: com o curto, o som falhava e era reaberto no meio do
+# jogo até chegar neste tamanho, e numa das vezes o jogo travou 230 ms (teste 30). 1024 é o original.
+export HORIZON_AUDIO_BUFFER=4096
+# Ao renascer, a memória de vídeo do mundo (24 MB) é reaproveitada em vez de pedida de novo (cada
+# morte dava uma travada de 200 a 330 ms, teste 30). 0 desliga.
+export HORIZON_ARENA_KEEP=1
 rm -f "$GAMEDIR"/gl-rastro*.txt "$GAMEDIR"/travado*.txt "$GAMEDIR"/ram*.log "$GAMEDIR"/log-jogo-*.txt
 export RUST_BACKTRACE=1
 export SDL_GAMECONTROLLERCONFIG="${sdl_controllerconfig:-$SDL_GAMECONTROLLERCONFIG}"
@@ -161,6 +197,11 @@ proteger_graficos() {
 }
 proteger_graficos
 
+# Limite de FPS: 60 ou 30. 30 esquenta e gasta menos, e é mais constante em lugares pesados.
+FPS=60
+[ -s "$GAMEDIR/game/options.txt" ] && sed -i "s/^maxFps:.*/maxFps:$FPS/" "$GAMEDIR/game/options.txt"
+[ -s "$GAMEDIR/game/horizon-graphics.txt" ] && sed -i "s/^targetFps:.*/targetFps:$FPS/" "$GAMEDIR/game/horizon-graphics.txt"
+
 # Servidor: a primeira linha de servidor.txt (ex.: 192.168.0.10:25565). Vazio abre o menu.
 ARGS=(--resources "$GAMEDIR/resources" --game-dir "$GAMEDIR/game" --fullscreen)
 SERVER="$(grep -v '^#' "$GAMEDIR/servidor.txt" 2>/dev/null | head -n1 | tr -d '[:space:]')"
@@ -179,10 +220,87 @@ echo "args: ${ARGS[*]}"
 # thread: como zeros, mas os quadros são enviados e mostrados por outra thread, e a CPU prepara
 # o próximo enquanto a GPU desenha (teste 20: +10% FPS no benchmark, sem travar). Se travar, a
 # próxima tentativa (zeros) volta a fazer tudo numa thread só.
-for MODO in thread zeros finish; do
+# direto (60 fps): a thread de envio vale também com VSync, o jogo não espera a GPU terminar cada
+# quadro (WGPU_KMS_PRESENT=fence), desenha direto na imagem da tela e não repete ao driver o que
+# já está configurado.
+# cerca: só a parte de não esperar a GPU, copiando o quadro para a imagem da tela no fim.
+# Um modo que travou fica anotado em modos-travados.txt e não é mais tentado; apague o arquivo
+# para tentar de novo.
+TRAVADOS="$GAMEDIR/modos-travados.txt"
+# Pedaços novos do mundo, que chegam ao andar, entram num buffer que a GPU ainda está lendo. Sem
+# isto a Mali duplica o buffer inteiro a cada pedaço e o jogo engasga ~150 ms (teste 28).
+#   compute: a própria GPU copia o pedaço, sem duplicar nem esperar
+#   finish:  espera a GPU antes de copiar, só nos quadros com pedaço novo
+# O Horizon-Teste-GPU.sh mede os dois e grava o melhor em copia.txt; sem ele, finish.
+COPIA=$(head -n1 "$GAMEDIR/copia.txt" 2>/dev/null | tr -d '[:space:]')
+case "$COPIA" in compute|finish) ;; *) COPIA=finish ;; esac
+echo "cópia de pedaços do mundo: $COPIA"
+# Terreno mais barato para a Mali, que é quem segura os 60 fps na floresta (teste 29): luz e
+# neblina por vértice em vez de por pixel (LITE), e primeiro o que não tem furos, depois folhas e
+# plantas (SPLIT), para a GPU descartar o que fica escondido. 0 volta ao desenho completo.
+export HORIZON_TERRAIN_LITE=1
+export HORIZON_TERRAIN_SPLIT=1
+# Menos trabalho para a CPU por desenho do mundo: a posição de cada pedaço vem de uma lista (UBO),
+# sem religar buffer a cada desenho, e trechos do mesmo pedaço a até 48 faces um do outro viram um
+# desenho só (BRIDGE). 0 desliga cada um.
+export HORIZON_TERRAIN_UBO=1
+export HORIZON_TERRAIN_BRIDGE=48
+# Buffers de envio de 1 MiB em vez de 4: criar um de 4 MiB no meio do jogo trava 30 a 50 ms.
+export HORIZON_SECTION_STAGING_MIB=1
+# Meia precisão nos dados que saem dos vértices do terreno (luz, cor e coordenada de textura):
+# a Mali grava esses dados na memória para cada vértice e relê para cada pixel; em 16 bits em vez
+# de 32, o tráfego cai pela metade. O gargalo nos trechos pesados é a geometria (teste 34). Apagar
+# a linha volta à precisão máxima.
+export WGPU_GLES_MEDIUMP_VARYINGS=vs_lite,vs_lite_opaque,vs_lite_cutout,vs_lite_opaque_indexed,vs_lite_cutout_indexed,fs_lite_opaque,fs_lite,fs_lite_translucent
+# Build 29: faces de bloco inteiro iguais e lado a lado viram uma face só (até 8x8 blocos):
+# a GPU processa menos vértices, o que mais pesa na Mali-G31 (teste 35/37: memória, não pixels).
+export HORIZON_TERRAIN_MERGE=1
+# Build 30: a interface (HUD) grava seus vértices em 3 buffers que se revezam. Regravar o mesmo
+# buffer enquanto a GPU ainda o usava fazia o driver da Mali copiar os 2,5 MiB inteiros a cada
+# quadro (teste 40, raio-x: a maior parte das cópias do driver, até mais de um núcleo).
+export HORIZON_HUD_RING=3
+# Build 31: o mesmo para os vértices dos mobs e itens no mundo (704 KiB copiados a cada quadro).
+export HORIZON_ENTITY_RING=3
+# Núcleos (NUCLEOS=1; 0 desliga): a thread de desenho (a principal) fica no núcleo 3 e a que
+# entrega os quadros à GPU (Render submit) no 2, as duas com prioridade maior (nice -10); a do
+# driver da Mali que manda o trabalho à GPU (mali-cmar-backe) também ganha prioridade (nice -5).
+# O resto (servidor, mundo, som, threads auxiliares do driver) usa qualquer núcleo, abaixo delas.
+# As threads de fundo continuam com prioridade menor (nice 10).
+NUCLEOS=${NUCLEOS:-1}
+ajustar_thread() { # TID NOME
+  case "$2" in
+    horizon-worker*|Chunk\ decoder*|horizon-region*|World\ data*|Server\ data*|occlusion*)
+      renice -n 10 -p "$1" >/dev/null 2>&1 ;;
+  esac
+  [ "$NUCLEOS" = 1 ] || return 0
+  case "$2" in
+    "Render submit")
+      $ESUDO taskset -p 4 "$1" >/dev/null 2>&1; $ESUDO renice -n -10 -p "$1" >/dev/null 2>&1 ;;
+    mali-cmar-backe*)
+      $ESUDO taskset -p f "$1" >/dev/null 2>&1; $ESUDO renice -n -5 -p "$1" >/dev/null 2>&1 ;;
+    *)
+      if [ "$1" = "$GAME_PID" ]; then
+        $ESUDO taskset -p 8 "$1" >/dev/null 2>&1; $ESUDO renice -n -10 -p "$1" >/dev/null 2>&1
+      else
+        # Threads novas herdam o núcleo de quem as criou: soltas em todos.
+        $ESUDO taskset -p f "$1" >/dev/null 2>&1
+      fi ;;
+  esac
+}
+for MODO in direto cerca thread zeros finish; do
+  [ "$MODO" != finish ] && grep -qx "$MODO" "$TRAVADOS" 2>/dev/null && continue
   unset WGPU_GLES_UPLOAD_FLUSH WGPU_GLES_UPLOAD_FINISH
+  unset WGPU_GLES_BUSY_COPY WGPU_KMS_PRESENT WGPU_KMS_PRESENT_STUCK WGPU_GLES_SKIP_REPEATS HORIZON_SUBMIT_FIFO HORIZON_DISPLAY_PACED
   export HORIZON_SUBMIT_THREAD=0
   case "$MODO" in
+    # 5 imagens e DISPLAY_PACED: até 2 quadros prontos de reserva, refeitos depois de cada atraso,
+    # para um quadro demorado não aparecer como travadinha.
+    direto)
+      export WGPU_GLES_UPLOAD_FINISH=nomap HORIZON_SUBMIT_THREAD=1 HORIZON_SUBMIT_FIFO=1
+      export WGPU_KMS_PRESENT=fence-direct:5 HORIZON_DISPLAY_PACED=1 WGPU_KMS_PRESENT_STUCK=exit WGPU_GLES_BUSY_COPY=$COPIA WGPU_GLES_SKIP_REPEATS=1 ;;
+    cerca)
+      export WGPU_GLES_UPLOAD_FINISH=nomap HORIZON_SUBMIT_THREAD=1 HORIZON_SUBMIT_FIFO=1
+      export WGPU_KMS_PRESENT=fence:3 WGPU_KMS_PRESENT_STUCK=exit WGPU_GLES_BUSY_COPY=$COPIA ;;
     thread) export WGPU_GLES_UPLOAD_FINISH=nomap HORIZON_SUBMIT_THREAD=1 ;;
     zeros) export WGPU_GLES_UPLOAD_FINISH=nomap ;;
     finish) export WGPU_GLES_UPLOAD_FINISH=1 ;;
@@ -215,10 +333,7 @@ for MODO in thread zeros finish; do
         TID=${TASK##*/}
         [ -n "${BAIXADA[$TID]}" ] && continue
         read -r COMM < "$TASK/comm" 2>/dev/null || continue
-        case "$COMM" in
-          horizon-worker*|Chunk\ decoder*|horizon-region*|World\ data*|Server\ data*|occlusion*)
-            renice -n 10 -p "$TID" >/dev/null 2>&1 ;;
-        esac
+        ajustar_thread "$TID" "$COMM"
         BAIXADA[$TID]=1
       done
       read -r STAT < /proc/$GAME_PID/stat 2>/dev/null
@@ -227,6 +342,8 @@ for MODO in thread zeros finish; do
       CPU=$(( ${UTIME:-0} + ${STIME:-0} ))
       if [ "$CPU" = "$LAST_CPU" ]; then PARADO=$((PARADO + 1)); else PARADO=0; fi
       LAST_CPU=$CPU
+      VOLTAS=$(( ${VOLTAS:-0} + 1 ))
+      [ $(( VOLTAS % 12 )) = 0 ] && echo "memória: $(memoria_mhz) MHz"
       if [ "$PARADO" -ge 6 ]; then
         echo "=== travado: ~30 s sem usar CPU ===" > "$GAMEDIR/travado-$MODO.txt"
         kill -9 "$GAME_PID" 2>/dev/null
@@ -243,8 +360,11 @@ for MODO in thread zeros finish; do
   pkill -f gptokeyb 2>/dev/null
   cp "$HORIZON_HOME/logs/latest.log" "$GAMEDIR/log-jogo-$MODO.txt" 2>/dev/null
   sync
+  # Código 86: a GPU parou de responder por 10 s e o jogo se encerrou sozinho.
+  [ "$RC" = 86 ] && echo "=== GPU sem resposta por 10 s ===" > "$GAMEDIR/travado-$MODO.txt"
   # Só tenta a próxima opção se esta travou.
   [ -f "$GAMEDIR/travado-$MODO.txt" ] || break
+  echo "$MODO" >> "$TRAVADOS"
   sleep 2
 done
 # Fim por falta de memória aparece no kernel.

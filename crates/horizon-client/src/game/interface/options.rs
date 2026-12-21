@@ -109,6 +109,19 @@ fn resolve_framerate_limit(
     }
 }
 
+/// `HORIZON_DISPLAY_PACED=1`, for a 60 Hz display that takes each presented frame in its turn
+/// (KMS, the R36H port): in a world, a limit of 60 lets frames be drawn ahead as fast as 120 a
+/// second. The display still shows 60, as a frame waits for a free image, but the frames drawn
+/// ahead build up again after a late one; at exactly 60 they never do, and from then on every
+/// frame a little late is a frame shown twice.
+fn display_paced(limit: i32, in_world: bool) -> i32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = limit == 60
+        && in_world
+        && *ON.get_or_init(|| std::env::var("HORIZON_DISPLAY_PACED").is_ok_and(|v| v == "1"));
+    if on { 120 } else { limit }
+}
+
 impl Game<'_> {
     pub(super) fn save_title_options(&mut self) {
         if let Some(title) = &self.title
@@ -1046,6 +1059,7 @@ impl Game<'_> {
             return;
         }
         let limit = if limit <= 0 { 10 } else { limit };
+        let limit = display_paced(limit, self.title.is_none());
         match self.settings.horizon.pacing {
             horizon_client::graphics::Pacing::Precise => {
                 horizon_client::window::end_frame(&mut self.limiter, limit, &mut self.frame_clock)

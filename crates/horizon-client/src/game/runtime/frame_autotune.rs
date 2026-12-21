@@ -2,7 +2,7 @@
 //! (`autotune`) and Dynamic Resolution (`dynamic_resolution`).
 
 use horizon_client::autotune::GpuCullingAuto;
-use horizon_client::dynamic_resolution::{DynamicResolution, Pace};
+use horizon_client::dynamic_resolution::{Bounds, DynamicResolution, Pace};
 use horizon_client::gfx::Renderer;
 use horizon_client::graphics::{GpuCullingMode, Graphics};
 use horizon_client::perf_overlay::FrameGraph;
@@ -18,10 +18,17 @@ pub(super) fn observe(
     r: &mut Renderer,
     (cpu_ms, frame_ms): (f32, f32),
 ) {
+    // `HORIZON_DYNRES`: Dynamic Resolution on, with its own floor and ceiling.
+    let port = Bounds::from_env();
+    let floor = port.map_or(g.resolution_scale, |(floor, _)| floor);
+    if let Some((_, bounds)) = port
+        && dynamic.set_bounds(bounds)
+    {
+        apply_world_post(r, g, dynamic.scale(floor));
+    }
     // The performance overlay names the scale while it moves on its own.
-    graph.dynamic_scale = g
-        .dynamic_resolution
-        .then(|| dynamic.scale(g.resolution_scale));
+    graph.dynamic_scale =
+        (g.dynamic_resolution || port.is_some()).then(|| dynamic.scale(floor));
     if !settled {
         return;
     }
@@ -44,17 +51,22 @@ pub(super) fn observe(
     }
     // Dynamic Resolution: gentle while a shader pack runs (its history starts over at each
     // change), quick for Horizon's own renderer.
-    if g.dynamic_resolution {
+    if g.dynamic_resolution || port.is_some() {
         let pace = if r.shader_pack_kind().is_some() {
             Pace::Gentle
         } else {
             Pace::Quick
         };
         if let Some(scale) =
-            dynamic.observe(gpu_ms, frame_ms, g.resolution_scale, g.target_fps, pace)
+            dynamic.observe(gpu_ms, frame_ms, floor, g.target_fps, pace)
         {
             // Debug only: it changes as often as the scene does, which would flood the log.
-            log::debug!("Horizon: Dynamic Resolution sets the world to {scale}%");
+            if port.is_some() {
+                // The port's log reads where the world went: one line per change, seconds apart.
+                log::info!("Horizon: Dynamic Resolution sets the world to {scale}%");
+            } else {
+                log::debug!("Horizon: Dynamic Resolution sets the world to {scale}%");
+            }
             apply_world_post(r, g, scale);
         }
     }
@@ -63,7 +75,9 @@ pub(super) fn observe(
 /// The world's resolution scale in percent: Dynamic Resolution's where it is on, else the
 /// setting's.
 pub(super) fn world_scale(g: &Graphics, dynamic: &DynamicResolution) -> u32 {
-    if g.dynamic_resolution {
+    if let Some((floor, _)) = Bounds::from_env() {
+        dynamic.scale(floor)
+    } else if g.dynamic_resolution {
         dynamic.scale(g.resolution_scale)
     } else {
         g.resolution_scale

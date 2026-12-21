@@ -200,6 +200,11 @@ pub struct Arena {
     attributes: bool,
     looks_enabled: bool,
     compact_min_free: u64,
+    /// R36H port, `HORIZON_ARENA_KEEP=1`: the page a world reload emptied, for the next page
+    /// made. A respawn drops every section and fills as much again: on a handheld that gave
+    /// 24 MB back while asking for another 24 MB, zeroed a page of memory at a time.
+    keep: bool,
+    kept: Option<Page>,
     /// Tests: GPU-local pages fail as if video memory were full.
     #[cfg(test)]
     video_memory_full: bool,
@@ -301,6 +306,8 @@ impl Arena {
             attributes: false,
             looks_enabled: false,
             compact_min_free: COMPACT_MIN_FREE,
+            keep: keep_pages(),
+            kept: None,
             #[cfg(test)]
             video_memory_full: false,
             #[cfg(test)]
@@ -359,7 +366,8 @@ impl Arena {
                 let size = |b: &Option<wgpu::Buffer>| b.as_ref().map_or(0, wgpu::Buffer::size);
                 p.capacity * self.stride + size(&p.sources) + size(&p.looks)
             })
-            .sum()
+            .sum::<u64>()
+            + self.kept.as_ref().map_or(0, |p| p.capacity * self.stride)
     }
     /// The most vertices a page holds.
     pub fn page_vertices(&self) -> u64 {
@@ -478,6 +486,16 @@ impl Arena {
     /// A new page's buffer (`create`, which may spill) and its looks at `capacity`; `None`
     /// when either has no memory, dropping what was made.
     fn new_page(&mut self, device: &wgpu::Device, capacity: u64) -> Option<Page> {
+        // What its ranges held is never drawn: a range is written whole before any draw names it.
+        if let Some(kept) = self.kept.take()
+            && kept.capacity >= capacity
+            && kept.capacity <= self.page_limit
+            && !self.looks_enabled
+            && !self.sources_enabled
+            && !self.attributes
+        {
+            return Some(kept);
+        }
         let (buffer, host) = self.create(device, capacity, true)?;
         Some(Page {
             buffer,
@@ -1011,12 +1029,22 @@ impl Arena {
     /// the buffers of the pages it emptied, for a [`Graveyard`].
     pub fn trim(&mut self) -> Vec<wgpu::Buffer> {
         let mut released = Vec::new();
+        let mut emptied = Vec::new();
         for page in &mut self.pages {
             if page
                 .as_ref()
                 .is_some_and(|p| p.free.is_all_free(p.capacity))
                 && let Some(p) = page.take()
             {
+                emptied.push(p);
+            }
+        }
+        // Kept only when nothing is left to draw: one of several pages that empties goes back.
+        let all = self.pages.iter().all(Option::is_none);
+        for p in emptied {
+            if all {
+                released.extend(self.keep_or_release(p));
+            } else {
                 released.push(p.buffer);
                 released.extend(p.sources);
                 released.extend(p.looks);
@@ -1036,12 +1064,35 @@ impl Arena {
         self.closing = None;
         self.sources_enabled = false;
         let mut released = Vec::new();
-        for p in self.pages.drain(..).flatten() {
-            released.push(p.buffer);
-            released.extend(p.sources);
-            released.extend(p.looks);
+        let pages: Vec<Page> = self.pages.drain(..).flatten().collect();
+        for p in pages {
+            released.extend(self.keep_or_release(p));
         }
         released
+    }
+    /// Keeps the emptied `page` for the next one made, where the arena does (`keep`) and it is
+    /// plain and larger than the one kept; gives back the buffers nothing keeps.
+    fn keep_or_release(&mut self, mut page: Page) -> Vec<wgpu::Buffer> {
+        let plain = !page.host && page.sources.is_none() && page.looks.is_none();
+        let larger = self
+            .kept
+            .as_ref()
+            .is_none_or(|k| k.capacity < page.capacity);
+        let released = if self.keep && plain && larger {
+            page.free = FreeList::new(page.capacity);
+            self.kept.replace(page)
+        } else {
+            Some(page)
+        };
+        released
+            .into_iter()
+            .flat_map(|p| [Some(p.buffer), p.sources, p.looks])
+            .flatten()
+            .collect()
+    }
+    /// The world left: gives back the page kept for a reload (`keep`).
+    pub fn release_kept(&mut self) -> Option<wgpu::Buffer> {
+        self.kept.take().map(|p| p.buffer)
     }
 }
 
@@ -1120,6 +1171,11 @@ pub fn free_later<T: Send + 'static>(items: Vec<T>) {
 
 /// `create_buffer` with an out-of-memory failure returned instead of raised
 /// (raised errors are fatal).
+fn keep_pages() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| std::env::var("HORIZON_ARENA_KEEP").is_ok_and(|v| v == "1"))
+}
+
 pub(super) fn try_create(
     device: &wgpu::Device,
     label: &str,
@@ -1140,6 +1196,44 @@ pub(super) fn try_create(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With `keep`, a reload's arena fills the buffer the last one left instead of a new one,
+    /// and gives it back when the world leaves.
+    #[test]
+    fn a_reload_fills_the_page_it_emptied() {
+        let Some((_, device, queue)) = super::super::test_gpu::optional_device() else {
+            return;
+        };
+        for cleared in [true, false] {
+            let mut arena = Arena::with_usage(
+                &device,
+                4,
+                GRAIN * 4,
+                wgpu::BufferUsages::VERTEX,
+                GRAIN * 64,
+            );
+            arena.keep = true;
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let (page, start) = arena.alloc(&device, &mut encoder, GRAIN * 3).unwrap();
+            let buffer = arena.buffer(page).clone();
+            let released = if cleared {
+                arena.clear()
+            } else {
+                arena.release_all([(page, start, GRAIN * 3)]);
+                arena.trim()
+            };
+            assert!(released.is_empty());
+            assert!(!arena.has_page(page));
+            // The whole page is free again.
+            let (page, start) = arena.alloc(&device, &mut encoder, GRAIN * 4).unwrap();
+            assert_eq!(start, 0);
+            assert!(*arena.buffer(page) == buffer);
+            assert!(arena.clear().is_empty());
+            assert!(arena.release_kept() == Some(buffer));
+            assert!(arena.release_kept().is_none());
+            queue.submit([encoder.finish()]);
+        }
+    }
 
     /// A released page is handed back for freeing `GRAVE_FRAMES` frames later, in order.
     #[test]

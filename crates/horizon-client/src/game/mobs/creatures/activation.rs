@@ -49,6 +49,9 @@ static SKIPPED: AtomicU64 = AtomicU64::new(0);
 static SEEN: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
+    /// The mobs that sat out this thread's last mob pass, until the next one begins.
+    static SAT_OUT: std::cell::RefCell<horizon_client::fast_hash::FxHashSet<u32>> =
+        std::cell::RefCell::default();
     /// The mobs that sat out this thread's last mob pass, until their states are described.
     static ASLEEP: std::cell::RefCell<horizon_client::fast_hash::FxHashSet<u32>> =
         std::cell::RefCell::default();
@@ -66,6 +69,18 @@ pub(in crate::game) fn asleep(id: u32) -> bool {
     ASLEEP.with_borrow(|asleep| asleep.contains(&id))
 }
 
+/// The mobs that sat out the last pass: they stand where it left them, so whether they are on
+/// something to climb, which only others' pushes ask of them, is as it was. Empty when off.
+pub(super) fn sat_out() -> horizon_client::fast_hash::FxHashSet<u32> {
+    SAT_OUT.take()
+}
+
+/// Gives `sat_out`'s set back, empty, for the next pass to fill.
+pub(super) fn give_back_sat_out(mut set: horizon_client::fast_hash::FxHashSet<u32>) {
+    set.clear();
+    SAT_OUT.set(set);
+}
+
 /// The states of the tick are described: what changes from here on is for the next pass to tell.
 pub(in crate::game) fn wake_all() {
     ASLEEP.with_borrow_mut(|asleep| asleep.clear());
@@ -78,6 +93,7 @@ pub(super) fn begin_pass() {
         return;
     }
     wake_all();
+    SAT_OUT.with_borrow_mut(|set| set.clear());
     let tick = TICK.fetch_add(1, Ordering::Relaxed) + 1;
     if tick % 600 == 0 {
         let skipped = SKIPPED.swap(0, Ordering::Relaxed);
@@ -108,6 +124,7 @@ pub(super) fn skip(m: &horizon_client::mobs::Mob, nearest2: Option<f64>) -> bool
     let tick = TICK.load(Ordering::Relaxed);
     let skip = (tick + u64::from(m.id)) % every != 0;
     if skip {
+        SAT_OUT.with_borrow_mut(|set| set.insert(m.id));
         if reuse_states() {
             ASLEEP.with_borrow_mut(|asleep| asleep.insert(m.id));
         }

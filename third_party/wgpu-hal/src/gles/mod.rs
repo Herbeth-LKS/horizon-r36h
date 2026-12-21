@@ -101,6 +101,15 @@ mod kms_splash;
 #[cfg(not(target_family = "wasm"))]
 mod gl_stats;
 #[cfg(not(target_family = "wasm"))]
+mod gl_busy_copy;
+#[cfg(not(target_family = "wasm"))]
+mod gl_repeats;
+#[cfg(not(target_family = "wasm"))]
+mod gl_gpu_time;
+/// GPU frame times from `WGPU_GLES_GPU_TIME` (the R36H port's Dynamic Resolution reads them).
+#[cfg(not(target_family = "wasm"))]
+pub use self::gl_gpu_time::{on as gpu_time_on, results as gpu_time_results, take_frame_times};
+#[cfg(not(target_family = "wasm"))]
 mod gl_trace;
 #[cfg(all(not(webgl), any(not(windows), windows_angle)))]
 pub use self::egl::{AdapterContext, AdapterContextLock, Instance, Surface};
@@ -390,6 +399,10 @@ pub struct Queue {
     temp_query_results: Mutex<Vec<u64>>,
     draw_buffer_count: AtomicU8,
     current_index_buffer: Mutex<Option<glow::Buffer>>,
+    #[cfg(not(target_family = "wasm"))]
+    busy_copy: gl_busy_copy::BusyCopy,
+    /// The GPU was waited for (`gl_busy_copy`) and nothing was drawn since.
+    gpu_idle: core::sync::atomic::AtomicBool,
 }
 
 impl Drop for Queue {
@@ -398,6 +411,8 @@ impl Drop for Queue {
         unsafe { gl.delete_framebuffer(self.draw_fbo) };
         unsafe { gl.delete_framebuffer(self.copy_fbo) };
         unsafe { gl.delete_buffer(self.zero_buffer) };
+        #[cfg(not(target_family = "wasm"))]
+        unsafe { self.busy_copy.destroy(gl) };
     }
 }
 
@@ -417,6 +432,8 @@ pub struct Buffer {
     /// `Buffer` is `Clone`, so the guard is shared via `Arc`
     /// and only fires its callback once every clone is dropped.
     drop_guard: Option<Arc<crate::DropGuard>>,
+    /// Written in pieces while frames draw from it (`gl_busy_copy`).
+    streamed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1065,6 +1082,10 @@ enum Command {
     InsertDebugMarker(Range<u32>),
     PushDebugGroup(Range<u32>),
     PopDebugGroup,
+    /// A pass begins, with its label (`WGPU_GLES_GPU_TIME`).
+    GpuTimeBegin(Option<Range<u32>>),
+    /// The pass ends (`WGPU_GLES_GPU_TIME`).
+    GpuTimeEnd,
     SetImmediates {
         uniform: ImmediateDesc,
         /// Offset from the start of the `data_bytes`

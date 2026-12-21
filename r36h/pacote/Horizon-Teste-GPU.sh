@@ -1,7 +1,7 @@
 #!/bin/bash
 # Teste da GPU para o port do Horizon: roda o kms-repro (sem o jogo e sem nada do Minecraft)
 # em vários cenários. Cada um repete as trocas de tela e os envios de textura do Horizon com
-# uma mudança. Um cenário que trava é encerrado em 30 s. O resumo fica em
+# uma mudança. Um cenário que trava é encerrado em 45 s. O resumo fica em
 # ports/horizon/teste-gpu/resultado.txt e o log de cada cenário na mesma pasta.
 
 XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
@@ -46,18 +46,21 @@ restore() {
 trap restore EXIT
 
 echo "=== $(date) ===" > "$OUT/resultado.txt"
+# Só os do buffer do mundo (uns 2 minutos). TODOS=1 roda também os antigos.
+TODOS=0
 CENARIOS=$(./kms-repro lista | cut -f1)
+[ "$TODOS" = 1 ] || CENARIOS=$(echo "$CENARIOS" | grep -E '^mundo-')
 TOTAL=$(echo "$CENARIOS" | wc -l)
 N=0
 for C in $CENARIOS; do
   N=$((N + 1))
-  msg "Teste da GPU: cenário $N de $TOTAL ($C)... no máximo 30 s cada"
+  msg "Teste da GPU: cenário $N de $TOTAL ($C)... no máximo 45 s cada"
   DMESG_START=$($ESUDO dmesg 2>/dev/null | wc -l)
   WGPU_GLES_TRACE=1 WGPU_GLES_TRACE_FILE="$OUT/$C-rastro.txt" RUST_BACKTRACE=1 \
     ./kms-repro "$C" /dev/dri/card0 > "$OUT/$C.log" 2>&1 &
   PID=$!
-  # Espera até 30 s; se não terminou, anota onde cada thread parou e encerra.
-  for _ in $(seq 60); do
+  # Espera até 45 s; se não terminou, anota onde cada thread parou e encerra.
+  for _ in $(seq 90); do
     kill -0 "$PID" 2>/dev/null || break
     sleep 0.5
   done
@@ -78,11 +81,20 @@ for C in $CENARIOS; do
     if grep -q "RESULTADO: passou" "$OUT/$C.log"; then R="passou"; else R="falhou (código $RC)"; fi
   fi
   ONDE=$(grep -v "^\s*$" "$OUT/$C.log" | grep -v "=== travou\|^--- thread\|^\[<" | grep -E "^ *[0-9]+\.[0-9]+s" | tail -n1 | cut -c1-120)
+  grep -oE "CARGA: .*" "$OUT/$C.log" | sed "s/^/$C  /" >> "$OUT/resultado.txt"
   printf '%-14s %-18s último passo: %s\n' "$C" "$R" "$ONDE" >> "$OUT/resultado.txt"
   $ESUDO dmesg 2>/dev/null | tail -n +"$((DMESG_START + 1))" > "$OUT/$C-dmesg.log"
   sync
   sleep 1
 done
+
+# O melhor modo de copiar pedaços do mundo, para o Horizon.sh: o de menor p99 entre os que passaram.
+fps_p99() { grep -q "RESULTADO: passou" "$OUT/$1.log" 2>/dev/null && sed -n 's/.*CARGA:.*p99 \([0-9]*\)\..*/\1/p' "$OUT/$1.log"; }
+E=$(fps_p99 mundo-espera); P=$(fps_p99 mundo-compute)
+COPIA=finish
+[ -n "$P" ] && [ "$P" -le "${E:-9999}" ] && COPIA=compute
+echo "$COPIA" > "$GAMEDIR/copia.txt"
+echo "melhor cópia: $COPIA (p99: espera ${E:-falhou} ms, compute ${P:-falhou} ms)" >> "$OUT/resultado.txt"
 
 cat "$OUT/resultado.txt"
 msg "Teste da GPU terminado: veja ports/horizon/teste-gpu/resultado.txt"

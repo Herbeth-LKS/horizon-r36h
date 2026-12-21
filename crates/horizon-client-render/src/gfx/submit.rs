@@ -23,6 +23,15 @@ pub fn wanted() -> bool {
     }
 }
 
+/// `HORIZON_SUBMIT_FIFO=1`: frames with VSync go to the submit thread too. Off by default, as a
+/// Wayland window is told of a frame (`pre_present_notify`) on its own thread just before it is
+/// presented; a window straight on the display (KMS, the R36H port) has nobody to tell, and
+/// there submitting and presenting in place held the window's thread 12 ms of each frame.
+pub fn vsync_too() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HORIZON_SUBMIT_FIFO").is_ok_and(|v| v == "1"))
+}
+
 /// Work to start right after a frame's submission (a readback's `map_async`).
 pub type AfterSubmit = Box<dyn FnOnce() + Send>;
 

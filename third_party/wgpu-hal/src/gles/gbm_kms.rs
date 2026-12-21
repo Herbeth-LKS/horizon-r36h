@@ -16,6 +16,8 @@ use std::os::fd::RawFd;
 
 use hashbrown::HashMap;
 
+pub(super) mod fenced;
+
 pub(super) const EGL_PLATFORM_GBM_KHR: u32 = 0x31D7;
 
 /// `GBM_FORMAT_XRGB8888` / `DRM_FORMAT_XRGB8888` ('XR24').
@@ -206,6 +208,18 @@ struct Lib {
     gbm_surface_release_buffer: unsafe extern "C" fn(*mut GbmSurface, *mut GbmBo),
     gbm_surface_has_free_buffers: unsafe extern "C" fn(*mut GbmSurface) -> ffi::c_int,
     /// Returns `union gbm_bo_handle`, 64 bits; the GEM handle is its `u32`.
+    /// For images of our own (`fenced`); an old libgbm may lack them.
+    gbm_bo_create: Option<
+        unsafe extern "C" fn(
+            *mut GbmDevice,
+            width: u32,
+            height: u32,
+            format: u32,
+            flags: u32,
+        ) -> *mut GbmBo,
+    >,
+    gbm_bo_destroy: Option<unsafe extern "C" fn(*mut GbmBo)>,
+    gbm_bo_get_fd: Option<unsafe extern "C" fn(*mut GbmBo) -> ffi::c_int>,
     gbm_bo_get_handle: unsafe extern "C" fn(*mut GbmBo) -> u64,
     gbm_bo_get_stride: unsafe extern "C" fn(*mut GbmBo) -> u32,
     gbm_bo_get_width: unsafe extern "C" fn(*mut GbmBo) -> u32,
@@ -298,6 +312,9 @@ impl Lib {
             gbm_surface_lock_front_buffer: sym!(gbm, "gbm_surface_lock_front_buffer"),
             gbm_surface_release_buffer: sym!(gbm, "gbm_surface_release_buffer"),
             gbm_surface_has_free_buffers: sym!(gbm, "gbm_surface_has_free_buffers"),
+            gbm_bo_create: unsafe { gbm.get(b"gbm_bo_create\0") }.ok().map(|f| *f),
+            gbm_bo_destroy: unsafe { gbm.get(b"gbm_bo_destroy\0") }.ok().map(|f| *f),
+            gbm_bo_get_fd: unsafe { gbm.get(b"gbm_bo_get_fd\0") }.ok().map(|f| *f),
             gbm_bo_get_handle: sym!(gbm, "gbm_bo_get_handle"),
             gbm_bo_get_stride: sym!(gbm, "gbm_bo_get_stride"),
             gbm_bo_get_width: sym!(gbm, "gbm_bo_get_width"),
@@ -352,6 +369,9 @@ pub(super) struct KmsDisplay {
     /// or flip, from whichever swapchain (a replaced surface stays alive beside the new one),
     /// first takes this one's event.
     in_flight: std::sync::Mutex<Option<u32>>,
+    /// Held by a presenting thread (`fenced`) from a flip to its event, so two of them never
+    /// queue on the CRTC at once.
+    screen: std::sync::Mutex<()>,
     /// The swapchains alive, by serial. A renderer that replaces another can make its window
     /// surface while the old one still exists; the old one then lets go of every buffer it
     /// holds (`park`), or the Mali driver, short of buffers, waits for them forever.
@@ -421,6 +441,7 @@ impl KmsDisplay {
                 retired: std::sync::Mutex::new(Vec::new()),
                 swapchains: core::sync::atomic::AtomicU32::new(0),
                 in_flight: std::sync::Mutex::new(None),
+            screen: std::sync::Mutex::new(()),
                 live: std::sync::Mutex::new(Vec::new()),
                 simulated: true,
                 splash: None,
@@ -454,6 +475,7 @@ impl KmsDisplay {
             retired: std::sync::Mutex::new(Vec::new()),
             swapchains: core::sync::atomic::AtomicU32::new(0),
             in_flight: std::sync::Mutex::new(None),
+            screen: std::sync::Mutex::new(()),
             live: std::sync::Mutex::new(Vec::new()),
             simulated: false,
             splash: None,
@@ -658,6 +680,11 @@ impl KmsDisplay {
             live.push((serial, std::sync::Arc::downgrade(&bufs)));
         }
         Ok(KmsSwapchain {
+            width,
+            height,
+            format,
+            fenced: None,
+            fenced_tried: false,
             serial,
             surface,
             bufs,
@@ -911,6 +938,23 @@ impl KmsDisplay {
                 (self.lib.gbm_bo_get_handle)(bo) as u32,
             )
         };
+        let fb = self.add_fb(width, height, stride, format, handle)?;
+        sc.framebuffers.insert(bo as usize, fb);
+        Ok(fb)
+    }
+
+    /// A DRM framebuffer over a buffer (its GEM handle).
+    fn add_fb(
+        &self,
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: u32,
+        handle: u32,
+    ) -> Result<u32, String> {
+        if self.simulated {
+            return Ok(0);
+        }
         let mut fb = 0;
         let handles = [handle, 0, 0, 0];
         let pitches = [stride, 0, 0, 0];
@@ -939,8 +983,53 @@ impl KmsDisplay {
                 "drmModeAddFB for a {width}x{height} buffer (format {format:#x}) failed ({ret})"
             ));
         }
-        sc.framebuffers.insert(bo as usize, fb);
         Ok(fb)
+    }
+
+    /// Sets the screen's mode with `fb` on it.
+    fn set_crtc(&self, fb: u32) -> Result<(), String> {
+        if self.simulated {
+            return Ok(());
+        }
+        let _step = super::gl_trace::step(|| format!("drmModeSetCrtc fb {fb}"));
+        let (mut connector, mut mode) = (self.output.connector_id, self.output.mode);
+        let ret = unsafe {
+            (self.lib.drm_mode_set_crtc)(
+                self.fd,
+                self.output.crtc_id,
+                fb,
+                0,
+                0,
+                &mut connector,
+                1,
+                &mut mode,
+            )
+        };
+        if ret != 0 {
+            return Err(format!(
+                "drmModeSetCrtc failed ({ret}); is another program holding the screen (DRM \
+                 master)?"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Queues `fb` for the next vblank.
+    fn page_flip(&self, fb: u32) -> Result<(), String> {
+        let _step = super::gl_trace::step(|| format!("drmModePageFlip fb {fb}"));
+        let ret = unsafe {
+            (self.lib.drm_mode_page_flip)(
+                self.fd,
+                self.output.crtc_id,
+                fb,
+                DRM_MODE_PAGE_FLIP_EVENT,
+                ptr::null_mut(),
+            )
+        };
+        if ret != 0 {
+            return Err(format!("drmModePageFlip failed ({ret})"));
+        }
+        Ok(())
     }
 
     /// Tears a swapchain down after its EGL surface is gone. Its frame on screen stays there
@@ -1037,6 +1126,13 @@ pub(super) struct KmsSwapchain {
     /// Which swapchain of the display this is, for the log.
     serial: u32,
     surface: *mut GbmSurface,
+    width: u32,
+    height: u32,
+    format: u32,
+    /// Presenting behind fences, when asked for and the driver can (`fenced`).
+    pub(super) fenced: Option<fenced::Fenced>,
+    /// `fenced` was tried: a driver that cannot do it is not asked again.
+    pub(super) fenced_tried: bool,
     /// The buffers it holds, shared with the display, which parks them when a new swapchain
     /// replaces this one.
     bufs: std::sync::Arc<std::sync::Mutex<Buffers>>,

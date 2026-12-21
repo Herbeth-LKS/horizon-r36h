@@ -2683,6 +2683,7 @@ dependencies = [
  "unicode-bidi",
  "ureq",
  "wgpu",
+ "wgpu-hal",
  "winit",
  "zip",
  "zune-jpeg",

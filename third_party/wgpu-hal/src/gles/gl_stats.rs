@@ -36,12 +36,16 @@ pub(super) enum Part {
     Buffers,
     /// `glFinish` before the swap (`WGPU_GLES_FINISH_BEFORE_SWAP=1`): the GPU's own time.
     Finish,
+    /// Waiting for a free image, with every one drawn to or on its way to the screen.
+    ImageWait,
+    /// The presenting thread waiting for a frame's GPU work: in parallel with the rest.
+    FenceWait,
 }
 
-const PARTS: usize = 13;
+const PARTS: usize = 15;
 const NAMES: [&str; PARTS] = [
     "present", "blit", "swap", "kms", "flip wait", "submit", "draw", "copy", "pass", "state",
-    "map", "buffers", "gpu finish",
+    "map", "buffers", "gpu finish", "image wait", "fence wait",
 ];
 
 /// Whether the present waits for the GPU (`glFinish`) before the swap, to time the GPU apart.
@@ -84,6 +88,53 @@ impl Drop for Timer {
 
 pub(super) fn time(part: Part) -> Timer {
     Timer(every().map(|_| (part, Instant::now())))
+}
+
+/// Logs a command that held the CPU for more than `SLOW`, with the last copies between buffers
+/// before it: a driver may put a copy's cost on the draw that follows it.
+pub(super) struct Slow<'a>(Option<(&'a super::Command, Instant)>);
+
+const SLOW: Duration = Duration::from_millis(30);
+
+pub(super) fn slow(command: &super::Command) -> Slow<'_> {
+    Slow(every().map(|_| (command, Instant::now())))
+}
+
+impl Drop for Slow<'_> {
+    fn drop(&mut self) {
+        static COPIES: Mutex<std::collections::VecDeque<(Instant, alloc::string::String)>> =
+            Mutex::new(std::collections::VecDeque::new());
+        let Some((command, start)) = self.0 else {
+            return;
+        };
+        let took = start.elapsed();
+        let mut copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+        if took >= SLOW {
+            let mut what = alloc::format!("{command:?}");
+            what.truncate(what.floor_char_boundary(220));
+            let mut line = alloc::format!("slow GL command: {:.0} ms in {what}", took.as_secs_f64() * 1e3);
+            for (at, copy) in copies.iter() {
+                let ago = start.saturating_duration_since(*at).as_secs_f64() * 1e3;
+                line.push_str(&alloc::format!("; {ago:.0} ms before: {copy}"));
+            }
+            log::info!("{line}");
+        }
+        if let super::Command::CopyBufferToBuffer { dst, copy, .. } = command {
+            if copies.len() == 4 {
+                copies.pop_front();
+            }
+            copies.push_back((
+                start,
+                alloc::format!(
+                    "{} bytes into {:?} at {}{}",
+                    copy.size,
+                    dst.raw.map(|b| b.0.get()),
+                    copy.dst_offset,
+                    if dst.streamed { " (terrain)" } else { "" }
+                ),
+            ));
+        }
+    }
 }
 
 pub(super) fn count(what: Count, n: u64) {

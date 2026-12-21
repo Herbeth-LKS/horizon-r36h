@@ -509,6 +509,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 .map(|index| t.query_set.queries[index as usize]);
         }
 
+        #[cfg(not(target_family = "wasm"))]
+        if super::gl_gpu_time::every().is_some() {
+            let range = desc.label.map(|label| self.cmd_buffer.add_marker(label));
+            self.cmd_buffer.commands.push(C::GpuTimeBegin(range));
+        }
         self.state.render_size = desc.extent;
         self.state.resolve_attachments.clear();
         self.state.invalidate_attachments.clear();
@@ -713,6 +718,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
         if self.state.has_pass_label {
             self.cmd_buffer.commands.push(C::PopDebugGroup);
             self.state.has_pass_label = false;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if super::gl_gpu_time::every().is_some() {
+            self.cmd_buffer.commands.push(C::GpuTimeEnd);
         }
         self.state.instance_vbuf_mask = 0;
         self.state.dirty_vbuf_mask = 0;
@@ -1236,11 +1245,20 @@ impl crate::CommandEncoder for super::CommandEncoder {
             self.cmd_buffer.commands.push(C::PushDebugGroup(range));
             self.state.has_pass_label = true;
         }
+        #[cfg(not(target_family = "wasm"))]
+        if super::gl_gpu_time::every().is_some() {
+            let range = desc.label.map(|label| self.cmd_buffer.add_marker(label));
+            self.cmd_buffer.commands.push(C::GpuTimeBegin(range));
+        }
     }
     unsafe fn end_compute_pass(&mut self) {
         if self.state.has_pass_label {
             self.cmd_buffer.commands.push(C::PopDebugGroup);
             self.state.has_pass_label = false;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if super::gl_gpu_time::every().is_some() {
+            self.cmd_buffer.commands.push(C::GpuTimeEnd);
         }
 
         if let Some(query) = self.state.end_of_pass_timestamp.take() {
