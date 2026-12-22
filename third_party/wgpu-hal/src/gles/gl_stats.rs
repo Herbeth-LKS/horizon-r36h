@@ -2,8 +2,12 @@
 //! (`WGPU_GLES_STATS=<seconds>`): the parts of a present (blit, `eglSwapBuffers`, the KMS page
 //! flip and the wait for the previous one) and of queue submissions (their time, draw calls and
 //! uploads), summed and logged once per interval, per frame. Off, each sample is one relaxed load.
+//!
+//! Reading the clock around each GL command took 15% of the submitting thread on the R36H, so the
+//! commands of only one frame in 8 are timed (`WGPU_GLES_STATS_FRAMES=N`: one in N; 1, them all,
+//! which also catches every slow command).
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
@@ -58,10 +62,34 @@ pub(super) fn finish_before_swap() -> bool {
 pub(super) enum Count {
     Draws,
     Uploads,
+    /// Commands run, and commands skipped or cut short (`gl_repeats`).
+    Commands,
+    Skipped,
 }
 
 static NANOS: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
-static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Whether this frame's commands are timed, and how many frames' were.
+static SAMPLING: AtomicBool = AtomicBool::new(true);
+static SAMPLED: AtomicU64 = AtomicU64::new(0);
+
+fn one_in() -> u64 {
+    static ONE_IN: OnceLock<u64> = OnceLock::new();
+    *ONE_IN.get_or_init(|| {
+        std::env::var("WGPU_GLES_STATS_FRAMES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(8)
+    })
+}
+
+fn per_command(part: Part) -> bool {
+    matches!(
+        part,
+        Part::CmdDraw | Part::CmdCopy | Part::CmdPass | Part::CmdState
+    )
+}
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
 fn every() -> Option<Duration> {
@@ -87,7 +115,8 @@ impl Drop for Timer {
 }
 
 pub(super) fn time(part: Part) -> Timer {
-    Timer(every().map(|_| (part, Instant::now())))
+    let on = every().is_some() && (!per_command(part) || SAMPLING.load(Ordering::Relaxed));
+    Timer(on.then(|| (part, Instant::now())))
 }
 
 /// Logs a command that held the CPU for more than `SLOW`, with the last copies between buffers
@@ -97,7 +126,8 @@ pub(super) struct Slow<'a>(Option<(&'a super::Command, Instant)>);
 const SLOW: Duration = Duration::from_millis(30);
 
 pub(super) fn slow(command: &super::Command) -> Slow<'_> {
-    Slow(every().map(|_| (command, Instant::now())))
+    let on = every().is_some() && SAMPLING.load(Ordering::Relaxed);
+    Slow(on.then(|| (command, Instant::now())))
 }
 
 impl Drop for Slow<'_> {
@@ -148,7 +178,11 @@ pub(super) fn frame() {
     let Some(every) = every() else {
         return;
     };
-    FRAMES.fetch_add(1, Ordering::Relaxed);
+    let frame = FRAMES.fetch_add(1, Ordering::Relaxed);
+    if SAMPLING.load(Ordering::Relaxed) {
+        SAMPLED.fetch_add(1, Ordering::Relaxed);
+    }
+    SAMPLING.store((frame + 1).is_multiple_of(one_in()), Ordering::Relaxed);
     static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
     let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
@@ -158,17 +192,27 @@ pub(super) fn frame() {
     }
     *since = Some(now);
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
+    let sampled = SAMPLED.swap(0, Ordering::Relaxed).max(1) as f64;
     let mut line = alloc::format!(
         "GL per frame over {:.0}s ({} frames):",
         now.duration_since(start).as_secs_f64(),
         frames
     );
     for (i, name) in NAMES.iter().enumerate() {
-        let ms = NANOS[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+        let of = if matches!(*name, "draw" | "copy" | "pass" | "state") {
+            sampled
+        } else {
+            frames
+        };
+        let ms = NANOS[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / of;
         line.push_str(&alloc::format!(" {name} {ms:.1} ms,"));
     }
     let draws = COUNTS[Count::Draws as usize].swap(0, Ordering::Relaxed) as f64 / frames;
     let uploads = COUNTS[Count::Uploads as usize].swap(0, Ordering::Relaxed) as f64 / frames;
-    line.push_str(&alloc::format!(" {draws:.0} draws, {uploads:.1} texture uploads"));
+    let run = COUNTS[Count::Commands as usize].swap(0, Ordering::Relaxed) as f64 / frames;
+    let skipped = COUNTS[Count::Skipped as usize].swap(0, Ordering::Relaxed) as f64 / frames;
+    line.push_str(&alloc::format!(
+        " {draws:.0} draws, {uploads:.1} texture uploads, {run:.0} commands, {skipped:.0} skipped"
+    ));
     log::info!("{line}");
 }

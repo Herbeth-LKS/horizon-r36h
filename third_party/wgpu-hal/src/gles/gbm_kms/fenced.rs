@@ -622,6 +622,7 @@ impl Presenter {
             // The loading screen is up: the frame is drawn but not shown.
             let held = self.display.splash.as_ref().is_some_and(super::super::kms_splash::Splash::holds);
             let shown = !held && self.show(self.fbs[frame.image]);
+            super::super::shown::note(Instant::now());
             let mut state = self.shared.lock();
             if shown {
                 if let Some(covered) = state.on_screen.replace(frame.image) {

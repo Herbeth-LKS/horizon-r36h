@@ -1208,6 +1208,7 @@ impl crate::Adapter for super::Adapter {
                 features,
                 draw_fbo: unsafe { gl.create_framebuffer() }
                     .map_err(|_| crate::DeviceError::OutOfMemory)?,
+                attached: core::sync::atomic::AtomicU64::new(0),
                 copy_fbo: unsafe { gl.create_framebuffer() }
                     .map_err(|_| crate::DeviceError::OutOfMemory)?,
                 shader_clear_program,

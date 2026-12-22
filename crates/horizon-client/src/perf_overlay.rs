@@ -122,6 +122,97 @@ struct FrameLog {
     cpu: f32,
     gpu: f32,
     wait: f32,
+    /// `HORIZON_FRAME_LOG_SLOW=<ms>`: frames slower than this get a line of their own (100).
+    slow: Option<f32>,
+    thread: Option<ThreadTimes>,
+}
+
+/// What the kernel counts of this thread, read once a frame while `HORIZON_FRAME_LOG_SLOW` is
+/// set: a slow frame's line says whether it ran, waited for a core or waited for something else.
+struct ThreadTimes {
+    /// None where the kernel keeps no such file (the R36H's, as teste 43 showed).
+    schedstat: Option<std::fs::File>,
+    stat: std::fs::File,
+    ran_ns: u64,
+    queued_ns: u64,
+    faults: u64,
+    /// Page faults and ticks of CPU of the whole game, for what the other threads did meanwhile.
+    others: std::fs::File,
+    game_faults: u64,
+    game_ticks: u64,
+}
+
+/// What a frame took of the kernel's counts (`ThreadTimes`).
+struct Since {
+    /// Milliseconds run and queued for a core.
+    ran: Option<(f32, f32)>,
+    faults: u64,
+    game_faults: u64,
+    /// The whole game's CPU time, in hundredths of a second.
+    game_ticks: u64,
+}
+
+impl ThreadTimes {
+    fn open() -> Option<Self> {
+        let mut times = Self {
+            schedstat: std::fs::File::open("/proc/thread-self/schedstat").ok(),
+            stat: std::fs::File::open("/proc/thread-self/stat").ok()?,
+            others: std::fs::File::open("/proc/self/stat").ok()?,
+            ran_ns: 0,
+            queued_ns: 0,
+            faults: 0,
+            game_faults: 0,
+            game_ticks: 0,
+        };
+        let read = times.since_last();
+        log::info!(
+            "frames: slow ones named with this thread's faults ({}) and time in line ({})",
+            read.is_some(),
+            read.as_ref().is_some_and(|since| since.ran.is_some())
+        );
+        read.map(|_| times)
+    }
+
+    /// What was counted since the last call.
+    fn since_last(&mut self) -> Option<Since> {
+        let ran = self.schedstat.as_mut().and_then(|file| {
+            let text = read_again(file)?;
+            let mut words = text.split_whitespace().map(str::parse::<u64>);
+            Some((words.next()?.ok()?, words.next()?.ok()?))
+        });
+        let ran = ran.map(|(ran, queued)| {
+            let ms = |now: u64, before: u64| now.saturating_sub(before) as f32 / 1e6;
+            let since = (ms(ran, self.ran_ns), ms(queued, self.queued_ns));
+            (self.ran_ns, self.queued_ns) = (ran, queued);
+            since
+        });
+        let (faults, _) = faults_and_ticks(&read_again(&mut self.stat)?)?;
+        let (game_faults, game_ticks) = faults_and_ticks(&read_again(&mut self.others)?)?;
+        let since = Since {
+            ran,
+            faults: faults.saturating_sub(self.faults),
+            game_faults: game_faults.saturating_sub(self.game_faults),
+            game_ticks: game_ticks.saturating_sub(self.game_ticks),
+        };
+        (self.faults, self.game_faults, self.game_ticks) = (faults, game_faults, game_ticks);
+        Some(since)
+    }
+}
+
+fn read_again(file: &mut std::fs::File) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut text = String::new();
+    file.seek(SeekFrom::Start(0)).ok()?;
+    file.read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+/// Major page faults and CPU ticks (user and system) of a `/proc/.../stat` line. The name, in
+/// parentheses, may hold spaces.
+fn faults_and_ticks(stat: &str) -> Option<(u64, u64)> {
+    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    let field = |i: usize| fields.get(i)?.parse::<u64>().ok();
+    Some((field(9)?, field(11)? + field(12)?))
 }
 
 impl FrameLog {
@@ -138,10 +229,30 @@ impl FrameLog {
         };
         let now = Instant::now();
         let since = *self.since.get_or_insert(now);
+        if self.slow.is_none() {
+            let asked = std::env::var("HORIZON_FRAME_LOG_SLOW")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|ms| *ms > 0.0);
+            self.slow = Some(asked.unwrap_or(100.0));
+            self.thread = asked.and_then(|_| ThreadTimes::open());
+        }
+        let thread = self.thread.as_mut().and_then(ThreadTimes::since_last);
         // A long stall on a line of its own, for what the log says around it.
-        if frame_ms > 100.0 {
+        if frame_ms > self.slow.unwrap_or(100.0) {
+            let thread = thread.map_or(String::new(), |since| {
+                let ran = since.ran.map_or(String::new(), |(ran, queued)| {
+                    format!(" ran {ran:.0} queued {queued:.0},")
+                });
+                format!(
+                    ";{ran} {} major faults here, {} in the game, its CPU {} ms",
+                    since.faults,
+                    since.game_faults,
+                    since.game_ticks * 10
+                )
+            });
             log::info!(
-                "frames: one of {frame_ms:.0} ms (cpu {cpu_ms:.0} gpu {gpu_ms:.0} wait {wait_ms:.0})"
+                "frames: one of {frame_ms:.0} ms (cpu {cpu_ms:.0} gpu {gpu_ms:.0} wait {wait_ms:.0}{thread})"
             );
         }
         self.frames.push(frame_ms);
@@ -341,6 +452,13 @@ impl FrameGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stat_line_gives_faults_and_ticks() {
+        let line = "42 (Render thread) x) R 1 2 3 4 5 6 700 8 91 10 120 13 0 0 20 0";
+        assert_eq!(faults_and_ticks(line), Some((91, 133)));
+        assert_eq!(faults_and_ticks("42 (x) R 1"), None);
+    }
 
     fn at(start: Instant, ms: u64) -> Instant {
         start + Duration::from_millis(ms)

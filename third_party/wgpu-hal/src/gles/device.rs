@@ -649,13 +649,14 @@ impl super::Device {
         }
     }
 
-    fn create_shader(
+    /// One stage's final GLSL.
+    fn shader_source(
         gl: &glow::Context,
         naga_stage: naga::ShaderStage,
         stage: &crate::ProgrammableStage<super::ShaderModule>,
         context: CompilationContext,
         program: glow::Program,
-    ) -> Result<glow::Shader, crate::PipelineError> {
+    ) -> Result<String, crate::PipelineError> {
         let source = 'outer: {
             use naga::back::glsl;
             let pipeline_options = glsl::PipelineOptions {
@@ -753,8 +754,10 @@ impl super::Device {
         };
 
         let mediump = mediump_varyings(stage.entry_point, naga_stage, &source);
-        let source: &str = mediump.as_deref().unwrap_or(&source);
-        unsafe { Self::compile_shader(gl, source, naga_stage, stage.module.label.as_deref()) }
+        Ok(match mediump {
+            Some(source) => source.into(),
+            None => source.into_owned(),
+        })
     }
 
     unsafe fn create_pipeline<'a>(
@@ -846,7 +849,7 @@ impl super::Device {
         let mut immediates_items = ArrayVec::<_, { crate::MAX_CONCURRENT_SHADER_STAGES }>::new();
         let mut sampler_map = [None; super::MAX_TEXTURE_SLOTS];
         let mut has_stages = wgt::ShaderStages::empty();
-        let mut shaders_to_delete = ArrayVec::<_, { crate::MAX_CONCURRENT_SHADER_STAGES }>::new();
+        let mut sources = ArrayVec::<_, { crate::MAX_CONCURRENT_SHADER_STAGES }>::new();
         let mut clip_distance_count = 0;
 
         for &(naga_stage, stage) in &shaders {
@@ -864,43 +867,65 @@ impl super::Device {
                 clip_distance_count: &mut clip_distance_count,
             };
 
-            let shader = Self::create_shader(gl, naga_stage, stage, context, program)?;
-            shaders_to_delete.push(shader);
+            let source = Self::shader_source(gl, naga_stage, stage, context, program)?;
+            sources.push((naga_stage, source, stage.module.label.as_deref()));
         }
 
         // Create empty fragment shader if only vertex shader is present
         if has_stages == wgt::ShaderStages::VERTEX {
             let shader_src = format!("#version {glsl_version}\n void main(void) {{}}",);
             log::debug!("Only vertex shader is present. Creating an empty fragment shader",);
-            let shader = unsafe {
-                Self::compile_shader(
-                    gl,
-                    &shader_src,
-                    naga::ShaderStage::Fragment,
-                    Some("(wgpu internal) dummy fragment shader"),
-                )
-            }?;
-            shaders_to_delete.push(shader);
+            sources.push((
+                naga::ShaderStage::Fragment,
+                shader_src,
+                Some("(wgpu internal) dummy fragment shader"),
+            ));
         }
 
-        for &shader in shaders_to_delete.iter() {
-            unsafe { gl.attach_shader(program, shader) };
-        }
-        unsafe { gl.link_program(program) };
+        #[cfg(not(target_family = "wasm"))]
+        let (key, began) = {
+            let stages: Vec<(u8, &str)> = sources
+                .iter()
+                .map(|(stage, source, _)| (*stage as u8, source.as_str()))
+                .collect();
+            (super::gl_programs::key(&stages), std::time::Instant::now())
+        };
+        #[cfg(not(target_family = "wasm"))]
+        let kept = super::gl_programs::load(gl, program, &key);
+        #[cfg(target_family = "wasm")]
+        let kept = false;
 
-        for shader in shaders_to_delete {
-            unsafe { gl.delete_shader(shader) };
-        }
+        if !kept {
+            let mut shaders_to_delete =
+                ArrayVec::<_, { crate::MAX_CONCURRENT_SHADER_STAGES }>::new();
+            for (naga_stage, source, label) in &sources {
+                let shader = unsafe { Self::compile_shader(gl, source, *naga_stage, *label) }?;
+                shaders_to_delete.push(shader);
+            }
+            for &shader in shaders_to_delete.iter() {
+                unsafe { gl.attach_shader(program, shader) };
+            }
+            #[cfg(not(target_family = "wasm"))]
+            super::gl_programs::before_link(gl, program);
+            unsafe { gl.link_program(program) };
 
-        log::debug!("\tLinked program {program:?}");
+            for shader in shaders_to_delete {
+                unsafe { gl.delete_shader(shader) };
+            }
 
-        let linked_ok = unsafe { gl.get_program_link_status(program) };
-        let msg = unsafe { gl.get_program_info_log(program) };
-        if !linked_ok {
-            return Err(crate::PipelineError::Linkage(has_stages, msg));
-        }
-        if !msg.is_empty() {
-            log::debug!("\tLink message: {msg}");
+            log::debug!("\tLinked program {program:?}");
+
+            let linked_ok = unsafe { gl.get_program_link_status(program) };
+            let msg = unsafe { gl.get_program_info_log(program) };
+            if !linked_ok {
+                return Err(crate::PipelineError::Linkage(has_stages, msg));
+            }
+            if !msg.is_empty() {
+                log::debug!("\tLink message: {msg}");
+            }
+            // Before anything is set in it: a binary may carry the uniforms' values.
+            #[cfg(not(target_family = "wasm"))]
+            super::gl_programs::keep(gl, program, key, began);
         }
 
         if !private_caps.contains(PrivateCapabilities::SHADER_BINDING_LAYOUT) {

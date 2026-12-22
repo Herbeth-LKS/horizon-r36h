@@ -119,6 +119,15 @@ restore() {
 trap restore EXIT
 
 export HORIZON_HOME="$GAMEDIR/home"
+# Build 36, início mais rápido:
+#   PROGRAM_CACHE: os shaders compilados pela Mali ficam num arquivo; o primeiro início o cria e
+#   os seguintes o leem em vez de compilar tudo de novo. Pode ser apagado.
+#   QUICK_START: não monta nem desenha a tela de título provisória, que o loading esconde.
+#   STARTUP_TRACE: tempo de cada etapa do início (inicio.json; o do início anterior fica em
+#   inicio-anterior.json).
+export WGPU_GLES_PROGRAM_CACHE="$GAMEDIR/shaders-compilados.bin"
+export HORIZON_QUICK_START=1
+export HORIZON_STARTUP_TRACE="$GAMEDIR/inicio.json"
 export HORIZON_GRAPHICS_API=opengl
 export WINIT_KMS=1
 # A textura única do HUD (itens, blocos, interface) em no máximo 4096x4096 (64 MB): sem isso
@@ -134,7 +143,11 @@ export WGPU_GLES_TRACE=0
 # Resumo de FPS e tempos de quadro no log do jogo a cada 10 s (home/logs/latest.log).
 # Raio-x: fps e tempo da GPU a cada segundo, para alinhar com o raiox (perfilador e sistema).
 export HORIZON_FRAME_LOG=1
-export WGPU_GLES_STATS=10
+# Build 32: cada quadro acima de 40 ms no log, com o motivo: a thread rodando (ran), na fila por
+# um núcleo (queued) ou parada esperando memória/cartão (major faults).
+export HORIZON_FRAME_LOG_SLOW=40
+# Todos os comandos medidos (pesa ~15% da thread de envio): aqui interessa pegar cada comando lento.
+export WGPU_GLES_STATS=10 WGPU_GLES_STATS_FRAMES=1
 # Texturas animadas (água, lava, fogo) atualizadas a cada 2 ticks: mesma velocidade, metade
 # dos envios de textura (no benchmark, as animações custavam 13-20% do FPS).
 export HORIZON_ANIMATE_EVERY=2
@@ -167,18 +180,18 @@ rm -f "$GAMEDIR"/gl-rastro*.txt "$GAMEDIR"/travado*.txt "$GAMEDIR"/ram*.log "$GA
 export RUST_BACKTRACE=1
 export SDL_GAMECONTROLLERCONFIG="${sdl_controllerconfig:-$SDL_GAMECONTROLLERCONFIG}"
 
-# Proteção dos 30 fps: se os gráficos foram trocados por um preset do menu (Ultra, por exemplo) ou
-# ainda não existem, volta aos valores de graficos-30fps/. Só mexe em gráficos: volume, controles e
+# Proteção dos gráficos: se os gráficos foram trocados por um preset do menu (Ultra, por exemplo) ou
+# ainda não existem, volta aos valores de graficos-padrao/. Só mexe em gráficos: volume, controles e
 # mundos ficam como estão. 0 desliga, para quem quiser escolher os gráficos no menu.
 PROTEGER_GRAFICOS=1
 proteger_graficos() {
-  local certo="$GAMEDIR/graficos-30fps" jogo="$GAMEDIR/game" preset
+  local certo="$GAMEDIR/graficos-padrao" jogo="$GAMEDIR/game" preset
   [ "$PROTEGER_GRAFICOS" = 1 ] && [ -s "$certo/horizon-graphics.txt" ] && [ -s "$certo/options.txt" ] || return 0
   preset=$(sed -n 's/^preset:\([a-z_]*\).*/\1/p' "$jogo/horizon-graphics.txt" 2>/dev/null | head -n1)
   [ "$preset" = custom ] && [ -s "$jogo/options.txt" ] && return 0
-  echo "gráficos: preset '${preset:-nenhum}', voltando aos dos 30 fps"
+  echo "gráficos: preset '${preset:-nenhum}', voltando aos do port"
   mkdir -p "$jogo"
-  # Troca só as chaves de graficos-30fps/options.txt; as outras linhas do jogador ficam.
+  # Troca só as chaves de graficos-padrao/options.txt; as outras linhas do jogador ficam.
   touch "$jogo/options.txt"
   awk -F: 'NR==FNR{novo[$1]=$0; ordem[++n]=$1; next}
            ($1 in novo){print novo[$1]; feito[$1]=1; next} {print}
@@ -253,6 +266,9 @@ export HORIZON_TERRAIN_MERGE=1
 export HORIZON_HUD_RING=3
 # Build 31: o mesmo para os vértices dos mobs e itens no mundo (704 KiB copiados a cada quadro).
 export HORIZON_ENTITY_RING=3
+# Build 33: com mais de 4 chunks o terreno passa dos 24 MB iniciais. Em vez de trocar o buffer por
+# um maior e copiar tudo (0,4 a 0,8 s parado cada vez, teste 43), abre outro de 8 MB ao lado.
+export HORIZON_ARENA_PAGE_MIB=8
 # Raio-x: cada imagem nova gravada no atlas da interface (o driver copiava os 64 MiB dele).
 export HORIZON_LOG_ATLAS_PATCHES=1
 # Raio-x: o log nomeia os recursos da GPU a partir de 256 KB (achar o bloco de 708 KB copiado).
@@ -290,14 +306,17 @@ ajustar_thread() { # TID NOME
 for MODO in direto cerca thread zeros finish; do
   [ "$MODO" != finish ] && grep -qx "$MODO" "$TRAVADOS" 2>/dev/null && continue
   unset WGPU_GLES_UPLOAD_FLUSH WGPU_GLES_UPLOAD_FINISH
-  unset WGPU_GLES_BUSY_COPY WGPU_KMS_PRESENT WGPU_KMS_PRESENT_STUCK WGPU_GLES_SKIP_REPEATS HORIZON_SUBMIT_FIFO HORIZON_DISPLAY_PACED
+  unset WGPU_GLES_BUSY_COPY WGPU_KMS_PRESENT WGPU_KMS_PRESENT_STUCK WGPU_GLES_SKIP_REPEATS HORIZON_SUBMIT_FIFO HORIZON_DISPLAY_PACED HORIZON_DISPLAY_CLOCK
   export HORIZON_SUBMIT_THREAD=0
   case "$MODO" in
     # 5 imagens e DISPLAY_PACED: até 2 quadros prontos de reserva, refeitos depois de cada atraso,
     # para um quadro demorado não aparecer como travadinha.
     direto)
       export WGPU_GLES_UPLOAD_FINISH=nomap HORIZON_SUBMIT_THREAD=1 HORIZON_SUBMIT_FIFO=1
-      export WGPU_KMS_PRESENT=fence-direct:5 HORIZON_DISPLAY_PACED=1 WGPU_KMS_PRESENT_STUCK=exit WGPU_GLES_BUSY_COPY=$COPIA WGPU_GLES_SKIP_REPEATS=1 ;;
+      # Build 35: o mundo anda pelo relógio da tela, e a fila é curta (1 quadro adiantado, 2 por um
+      # tempo depois de um atraso). HORIZON_FRAMES_AHEAD=1, 2 ou 3 fixa a fila.
+      export HORIZON_DISPLAY_CLOCK=1
+      export WGPU_KMS_PRESENT=fence-direct:4 HORIZON_DISPLAY_PACED=1 WGPU_KMS_PRESENT_STUCK=exit WGPU_GLES_BUSY_COPY=$COPIA WGPU_GLES_SKIP_REPEATS=2 ;;
     cerca)
       export WGPU_GLES_UPLOAD_FINISH=nomap HORIZON_SUBMIT_THREAD=1 HORIZON_SUBMIT_FIFO=1
       export WGPU_KMS_PRESENT=fence:3 WGPU_KMS_PRESENT_STUCK=exit WGPU_GLES_BUSY_COPY=$COPIA ;;
@@ -307,15 +326,20 @@ for MODO in direto cerca thread zeros finish; do
   esac
   # Medição: quadros acima de 60 ms vão para o log com o tempo de cada etapa, e a partida
   # (os 10 primeiros minutos) é gravada em perf/ para análise no PC.
-  export HORIZON_SPIKES=60
-  export HORIZON_PROFILE="$GAMEDIR/perf"
+  # Desligado desde o build 32 (PERFIL=1 liga): com ele o jogo travava ~100 ms a cada 10 s
+  # (teste 42) e a medição ficava suja. O raio-x já mostra onde cada thread está.
+  unset HORIZON_SPIKES HORIZON_PROFILE
+  [ "${PERFIL:-0}" = 1 ] && export HORIZON_SPIKES=60 HORIZON_PROFILE="$GAMEDIR/perf"
   # A contagem de memória da gravação segurava o jogo 40 a 60 ms a cada 10 s (teste 29).
   export HORIZON_PROFILE_MEMORY=0
-  mkdir -p "$HORIZON_PROFILE"
+  [ -n "$HORIZON_PROFILE" ] && mkdir -p "$HORIZON_PROFILE"
   export WGPU_GLES_TRACE_FILE="$GAMEDIR/gl-rastro-$MODO.txt"
   msg "Horizon: carregando (tentativa: $MODO)... o primeiro início é lento"
   echo "=== tentativa $MODO ==="
   DMESG_START=$($ESUDO dmesg 2>/dev/null | wc -l)
+  # O último início não passou do loading: os shaders guardados podem ser a causa.
+  [ -f "$WGPU_KMS_SPLASH_GUARD" ] && rm -f "$WGPU_GLES_PROGRAM_CACHE"
+  [ -f "$HORIZON_STARTUP_TRACE" ] && mv -f "$HORIZON_STARTUP_TRACE" "$GAMEDIR/inicio-anterior.json"
   ./horizon-official "${ARGS[@]}" &
   GAME_PID=$!
   # Raio-x: perfilador por amostragem (50 vezes por segundo, onde cada thread do jogo está:

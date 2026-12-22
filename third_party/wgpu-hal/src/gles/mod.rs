@@ -110,6 +110,19 @@ mod gl_gpu_time;
 #[cfg(not(target_family = "wasm"))]
 pub use self::gl_gpu_time::{on as gpu_time_on, results as gpu_time_results, take_frame_times};
 #[cfg(not(target_family = "wasm"))]
+mod gl_programs;
+/// Shader compile times and what `WGPU_GLES_PROGRAM_CACHE` saved (the R36H port).
+#[cfg(not(target_family = "wasm"))]
+pub use self::gl_programs::programs_made;
+#[cfg(not(target_family = "wasm"))]
+mod shown;
+/// Whether the KMS loading screen covers the game's frames.
+#[cfg(target_os = "linux")]
+pub use self::kms_splash::covering as loading_screen_covers;
+/// When frames reached the screen, on KMS with fenced presentation (the R36H port).
+#[cfg(not(target_family = "wasm"))]
+pub use self::shown::take_shown;
+#[cfg(not(target_family = "wasm"))]
 mod gl_trace;
 #[cfg(all(not(webgl), any(not(windows), windows_angle)))]
 pub use self::egl::{AdapterContext, AdapterContextLock, Instance, Surface};
@@ -295,7 +308,7 @@ bitflags::bitflags! {
 
 type BindTarget = u32;
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 enum VertexAttribKind {
     #[default]
     Float, // glVertexAttribPointer
@@ -389,6 +402,8 @@ pub struct Queue {
     shared: Arc<AdapterShared>,
     features: wgt::Features,
     draw_fbo: glow::Framebuffer,
+    /// What may be attached to `draw_fbo`: bit N the colour slot N, bit 63 depth or stencil.
+    attached: core::sync::atomic::AtomicU64,
     copy_fbo: glow::Framebuffer,
     /// Shader program used to clear the screen for [`Workarounds::MESA_I915_SRGB_SHADER_CLEAR`]
     /// devices.
@@ -676,14 +691,14 @@ pub struct ShaderModule {
 
 impl crate::DynShaderModule for ShaderModule {}
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct VertexFormatDesc {
     element_count: i32,
     element_format: u32,
     attrib_kind: VertexAttribKind,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct AttributeDesc {
     location: u32,
     offset: u32,

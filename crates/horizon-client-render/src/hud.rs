@@ -29,6 +29,7 @@ mod material_name_tests;
 mod menu_pictures;
 mod model_reducing;
 mod pack_text;
+mod patches;
 pub mod pictures;
 pub(crate) mod sprite_modifiers;
 mod tint;
@@ -4143,6 +4144,8 @@ pub struct HudRenderer {
     pub sprite_animations: Vec<(Rect, crate::sprites::SpriteAnimation, (usize, usize, u32))>,
     /// The shared atlas texture, for run-time glyph uploads.
     pub atlas_texture: Option<wgpu::Texture>,
+    /// The larger patches the atlas texture holds (`patches::Held`).
+    held: patches::Held,
     pipeline: Pipeline,
     picture_pipeline: Pipeline,
     /// `RenderPipelines.CROSSHAIR`.
@@ -4471,6 +4474,7 @@ impl HudRenderer {
             dynamic_groups: HashMap::new(),
             dynamic_missing_group: None,
             atlas_texture: None,
+            held: patches::Held::default(),
             sprite_animations: Vec::new(),
             pipeline,
             picture_pipeline,
@@ -4624,51 +4628,53 @@ impl HudRenderer {
     }
     /// Stage `patches` into the shared atlas texture.
     pub fn upload_patches(
-        &self,
+        &mut self,
         uploads: &mut crate::gfx::upload::Uploads,
         encoder: &mut wgpu::CommandEncoder,
         patches: &[crate::font::Patch],
     ) {
-        if let Some(texture) = &self.atlas_texture {
-            // R36H raio-x (`HORIZON_LOG_ATLAS_PATCHES=1`): each write into the shared atlas made
-            // the Mali-G31's driver copy all of it (64 MiB) while the GPU still read it (teste 41).
-            static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if !patches.is_empty()
-                && *LOG.get_or_init(|| std::env::var_os("HORIZON_LOG_ATLAS_PATCHES").is_some())
+        let Some(texture) = &self.atlas_texture else {
+            return;
+        };
+        self.held.of(texture);
+        // R36H (`HORIZON_LOG_ATLAS_PATCHES=1`): each write into the shared atlas made the
+        // Mali-G31's driver copy all of it (64 MiB) while the GPU still read it (teste 41).
+        static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let log = *LOG.get_or_init(|| std::env::var_os("HORIZON_LOG_ATLAS_PATCHES").is_some());
+        let mut written = 0;
+        for p in patches {
+            if p.x.saturating_add(p.width) > texture.width()
+                || p.y.saturating_add(p.height) > texture.height()
+                || !self.held.takes(p)
             {
-                let pixels: u64 = patches.iter().map(|p| u64::from(p.width) * u64::from(p.height)).sum();
-                log::info!(
-                    "HUD atlas: {} patches, {pixels} px, first {}x{} at {},{}",
-                    patches.len(),
-                    patches[0].width,
-                    patches[0].height,
-                    patches[0].x,
-                    patches[0].y
-                );
+                continue;
             }
-            for p in patches {
-                if p.x.saturating_add(p.width) <= texture.width()
-                    && p.y.saturating_add(p.height) <= texture.height()
-                {
-                    uploads.texture(
-                        encoder,
-                        wgpu::TexelCopyTextureInfo {
-                            texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d {
-                                x: p.x,
-                                y: p.y,
-                                z: 0,
-                            },
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        p.width,
-                        p.height,
-                        &p.rgba,
-                    );
-                }
-            }
+            written += 1;
+            uploads.texture(
+                encoder,
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: p.x,
+                        y: p.y,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                p.width,
+                p.height,
+                &p.rgba,
+            );
         }
+        if log && written > 0 {
+            log::info!("HUD atlas: {written} of {} patches written", patches.len());
+        }
+    }
+    /// The patches of a frame that never reached the GPU go up again: what the atlas was
+    /// thought to hold is not known any more.
+    pub(crate) fn forget_patches(&mut self) {
+        self.held.forget();
     }
     /// Stage the batch's atlas patches, vertices and uniform: before the
     /// frame's first pass, so the copies share one command buffer.

@@ -157,6 +157,12 @@ bundles (Copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen), both under
 change: `mi_popcount` in `include/mimalloc/bits.h` uses mimalloc's portable bit count on MSVC
 x86/x64 instead of the POPCNT instruction, which CPUs before Nehalem lack (#7264).
 
+## gilrs-core
+
+`third_party/gilrs-core` is [gilrs-core](https://gitlab.com/gilrs-project/gilrs) 0.6.8 by Mateusz
+Sieczko and other GilRs Developers, under the Apache License 2.0 or the MIT license. One change:
+on Linux, a pad whose driver refuses a vibration (EINVAL) is not asked again every 50 ms.
+
 ## KEMAR headphone measurements
 
 `crates/horizon-client-render/src/audio/kemar.mhr` is the unmodified

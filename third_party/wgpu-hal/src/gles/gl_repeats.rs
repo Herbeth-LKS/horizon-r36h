@@ -1,27 +1,59 @@
-//! Skipping GL state that is already set (`WGPU_GLES_SKIP_REPEATS=1`).
+//! Skipping GL state that is already set (`WGPU_GLES_SKIP_REPEATS=1`, or `2` for more of it).
 //!
 //! The encoder writes a pipeline's and a bind group's whole state each time they are set, and the
 //! Mali blob does the work of each call, and of the next draw that validates it, even when
 //! nothing changed. This remembers the last command of each piece of state within one command
 //! buffer, where only the queue touches GL (it holds the context), and says when a command would
 //! set it to what it is. Any command not known to leave this state alone forgets all of it.
+//!
+//! With 1, a pipeline's vertex attributes are such a command, so each change of pipeline forgot
+//! everything. With 2 they are remembered too, as are the index buffer and the mip range each
+//! texture was last given, the commands that touch none of this are known, and a pass takes off
+//! the framebuffer only what the pass before it left there (`detaches_only_attached`).
 
 use super::Command as C;
 
 const SLOTS: usize = 32;
 /// Pieces of state with one value: program, primitive, depth, bias, depth and stencil tests,
-/// viewport, scissor, blend constant, color target.
-const SINGLE: usize = 9;
+/// viewport, scissor, blend constant, color target, index buffer.
+const SINGLE: usize = 10;
+/// Textures whose mip range is remembered.
+const RANGES: usize = 16;
 
 type Last<'a, const N: usize> = [Option<&'a C>; N];
 
+/// `WGPU_GLES_SKIP_REPEATS`: 0 (off), 1 or 2.
+fn level() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let level = match std::env::var("WGPU_GLES_SKIP_REPEATS").as_deref() {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        };
+        if level > 0 {
+            log::info!("GL: state that is already set is skipped (level {level})");
+        }
+        level
+    })
+}
+
+/// Whether a pass takes off the framebuffer only what was attached to it, not every slot.
+pub(super) fn detaches_only_attached() -> bool {
+    level() >= 2
+}
+
 pub(super) struct Repeats<'a> {
-    on: bool,
+    level: u8,
     single: Last<'a, SINGLE>,
     textures: Last<'a, SLOTS>,
     samplers: Last<'a, SLOTS>,
     buffers: Last<'a, SLOTS>,
     vertex_buffers: Last<'a, SLOTS>,
+    attributes: Last<'a, SLOTS>,
+    /// The last binding of each of the last textures bound, wherever it was.
+    ranges: Last<'a, RANGES>,
+    next_range: usize,
 }
 
 /// What is left to do of a command.
@@ -31,42 +63,78 @@ pub(super) enum Left {
     Nothing,
     /// A vertex buffer moved, with the same step mode: no need to set its divisor.
     VertexBufferOnly,
+    /// A texture bound with the mip range it already has.
+    TextureOnly,
 }
 
 impl<'a> Repeats<'a> {
     pub(super) fn new() -> Self {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        Self::with(*ON.get_or_init(|| {
-            let on = std::env::var("WGPU_GLES_SKIP_REPEATS").is_ok_and(|v| v == "1");
-            if on {
-                log::info!("GL: state that is already set is skipped");
-            }
-            on
-        }))
+        Self::with(level())
     }
 
-    fn with(on: bool) -> Self {
+    fn with(level: u8) -> Self {
         Self {
-            on,
+            level,
             single: [None; SINGLE],
             textures: [None; SLOTS],
             samplers: [None; SLOTS],
             buffers: [None; SLOTS],
             vertex_buffers: [None; SLOTS],
+            attributes: [None; SLOTS],
+            ranges: [None; RANGES],
+            next_range: 0,
         }
     }
 
     pub(super) fn left(&mut self, command: &'a C) -> Left {
-        if !self.on {
+        if self.level == 0 {
             return Left::All;
+        }
+        if self.level >= 2 {
+            match *command {
+                // None of these touches what is remembered here.
+                C::PushDebugGroup(_)
+                | C::PopDebugGroup
+                | C::InsertDebugMarker(_)
+                | C::GpuTimeBegin(_)
+                | C::GpuTimeEnd
+                | C::SetAlphaToCoverage(_)
+                | C::SetDrawColorBuffers(_)
+                | C::BindAttachment { .. }
+                | C::InvalidateAttachments(_)
+                | C::ClearColorU(..)
+                | C::ClearColorI(..)
+                | C::ClearDepth(_)
+                | C::ClearStencil(_)
+                | C::ClearDepthAndStencil(..) => return Left::All,
+                // The Mesa workaround clears with a shader, a program and tests of its own.
+                C::ClearColorF { .. } => {
+                    self.single = [None; SINGLE];
+                    return Left::All;
+                }
+                // A new pass: masks and tests are reset, and the textures it samples, maybe just
+                // drawn to, are bound again.
+                C::ResetFramebuffer { .. } => {
+                    self.single = [None; SINGLE];
+                    self.textures = [None; SLOTS];
+                    return Left::All;
+                }
+                _ => {}
+            }
         }
         let last = match *command {
             C::Draw { .. }
             | C::DrawIndexed { .. }
-            | C::SetIndexBuffer(_)
             | C::SetImmediates { .. }
             | C::SetStencilFunc { .. }
             | C::SetStencilOps { .. } => return Left::All,
+            C::SetIndexBuffer(_) if self.level == 1 => return Left::All,
+            C::SetIndexBuffer(_) => Some(&mut self.single[9]),
+            C::SetVertexAttribute {
+                buffer: None,
+                attribute_desc: ref vat,
+                ..
+            } if self.level >= 2 => self.attributes.get_mut(vat.location as usize),
             C::SetProgram(_) => Some(&mut self.single[0]),
             C::SetPrimitive(_) => Some(&mut self.single[1]),
             C::SetDepth(_) => Some(&mut self.single[2]),
@@ -101,13 +169,32 @@ impl<'a> Repeats<'a> {
             _ => None,
         };
         let Some(last) = last else {
-            *self = Self::with(true);
+            *self = Self::with(self.level);
             return Left::All;
         };
-        match last.replace(command) {
+        let left = match last.replace(command) {
             Some(before) => compare(before, command),
             None => Left::All,
+        };
+        if self.level >= 2 && left == Left::All && self.has_range(command) {
+            return Left::TextureOnly;
         }
+        left
+    }
+
+    /// Whether `command` binds a texture with the mip range it already has; remembers its range.
+    fn has_range(&mut self, command: &'a C) -> bool {
+        let C::BindTexture { texture, .. } = *command else {
+            return false;
+        };
+        for last in self.ranges.iter_mut().flatten() {
+            if matches!(**last, C::BindTexture { texture: t, .. } if t == texture) {
+                return compare(core::mem::replace(last, command), command) == Left::Nothing;
+            }
+        }
+        self.ranges[self.next_range] = Some(command);
+        self.next_range = (self.next_range + 1) % RANGES;
+        false
     }
 }
 
@@ -119,6 +206,15 @@ fn rect(r: &crate::Rect<i32>) -> [i32; 4] {
 fn compare(before: &C, now: &C) -> Left {
     let same = match (before, now) {
         (C::SetProgram(a), C::SetProgram(b)) => a == b,
+        (C::SetIndexBuffer(a), C::SetIndexBuffer(b)) => a == b,
+        (
+            C::SetVertexAttribute {
+                attribute_desc: a, ..
+            },
+            C::SetVertexAttribute {
+                attribute_desc: b, ..
+            },
+        ) => a == b,
         (C::SetPrimitive(a), C::SetPrimitive(b)) => a == b,
         (C::SetDepth(a), C::SetDepth(b)) => a.function == b.function && a.mask == b.mask,
         (C::SetDepthBias(a), C::SetDepthBias(b)) => a == b,
@@ -214,8 +310,92 @@ mod tests {
     }
 
     fn run(commands: &[C]) -> Vec<Left> {
-        let mut repeats = Repeats::with(true);
+        run_at(1, commands)
+    }
+
+    fn run_at(level: u8, commands: &[C]) -> Vec<Left> {
+        let mut repeats = Repeats::with(level);
         commands.iter().map(|c| repeats.left(c)).collect()
+    }
+
+    fn attribute(location: u32, offset: u32) -> C {
+        C::SetVertexAttribute {
+            buffer: None,
+            buffer_desc: Default::default(),
+            attribute_desc: super::super::AttributeDesc {
+                location,
+                offset,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn a_change_of_pipeline_forgets_nothing_at_level_2() {
+        use Left::*;
+        let commands = [
+            texture(0, 5, 0..1),
+            attribute(0, 0),
+            attribute(1, 12),
+            texture(0, 5, 0..1),
+            attribute(0, 0),
+            attribute(1, 16),
+        ];
+        assert_eq!(run_at(1, &commands), [All; 6]);
+        assert_eq!(
+            run_at(2, &commands),
+            [All, All, All, Nothing, Nothing, All]
+        );
+    }
+
+    #[test]
+    fn a_texture_keeps_its_mips_wherever_it_is_bound() {
+        use Left::*;
+        assert_eq!(
+            run_at(
+                2,
+                &[
+                    texture(0, 5, 0..1),
+                    texture(0, 6, 0..1),
+                    texture(0, 5, 0..1),
+                    texture(1, 5, 0..4),
+                    texture(0, 5, 0..4),
+                    texture(0, 5, 0..1),
+                    texture(1, 5, 0..1),
+                ]
+            ),
+            [All, All, TextureOnly, All, TextureOnly, All, TextureOnly]
+        );
+    }
+
+    #[test]
+    fn a_new_pass_sets_its_tests_and_textures_again_and_a_copy_everything() {
+        use Left::*;
+        let index = || C::SetIndexBuffer(glow::NativeBuffer(NonZeroU32::new(3).unwrap()));
+        let program = || C::SetProgram(glow::NativeProgram(NonZeroU32::new(3).unwrap()));
+        assert_eq!(
+            run_at(
+                2,
+                &[
+                    program(),
+                    index(),
+                    index(),
+                    attribute(0, 0),
+                    texture(0, 5, 0..1),
+                    C::ResetFramebuffer { is_default: false },
+                    program(),
+                    index(),
+                    attribute(0, 0),
+                    texture(0, 5, 0..1),
+                    C::TextureBarrier(wgt::TextureUses::RESOURCE),
+                    attribute(0, 0),
+                    texture(0, 5, 0..1),
+                ]
+            ),
+            [
+                All, All, Nothing, All, All, All, All, All, Nothing, TextureOnly, All, All, All
+            ]
+        );
     }
 
     #[test]

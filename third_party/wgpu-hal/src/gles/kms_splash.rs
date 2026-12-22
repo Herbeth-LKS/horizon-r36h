@@ -82,6 +82,14 @@ pub(super) fn config() -> Option<Config> {
     Some(Config { log, guard })
 }
 
+/// A loading screen is up: no frame of the game's is seen.
+static COVERS: AtomicBool = AtomicBool::new(false);
+
+/// Whether the game's frames are hidden behind a loading screen now.
+pub fn covering() -> bool {
+    COVERS.load(Ordering::Acquire)
+}
+
 /// The loading screen while it runs.
 pub(super) struct Splash {
     /// The game may show its frames.
@@ -116,15 +124,20 @@ impl Splash {
         let stop = Arc::new(AtomicBool::new(false));
         let (released2, stop2) = (released.clone(), stop.clone());
         let log = config.log;
+        COVERS.store(true, Ordering::Release);
         let thread = std::thread::Builder::new()
             .name("loading screen".to_string())
             .spawn(move || {
                 let why = animate(&pixels, &base.0, log, &stop2);
                 log::info!("KMS: loading screen done: {why}");
+                COVERS.store(false, Ordering::Release);
                 released2.store(true, Ordering::Release);
                 unmap(pixels);
             })
-            .map_err(|e| format!("loading screen thread: {e}"))?;
+            .map_err(|e| {
+                COVERS.store(false, Ordering::Release);
+                format!("loading screen thread: {e}")
+            })?;
         Ok(Self {
             released,
             stop,

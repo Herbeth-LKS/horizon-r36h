@@ -7,6 +7,8 @@ use glow::HasContext;
 
 use super::{conv::is_layered_target, Command as C, PrivateCapabilities};
 
+/// The bit of `Queue::attached` for a depth or stencil attachment.
+const DEPTH_STENCIL_BIT: u32 = 63;
 const DEBUG_ID: u32 = 0;
 
 fn extract_marker<'a>(data: &'a [u8], range: &core::ops::Range<u32>) -> &'a str {
@@ -1289,24 +1291,35 @@ impl super::Queue {
                     unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None) };
                 } else {
                     unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.draw_fbo)) };
+                    #[cfg(not(target_family = "wasm"))]
+                    let only_attached = super::gl_repeats::detaches_only_attached();
+                    #[cfg(target_family = "wasm")]
+                    let only_attached = false;
+                    let attached = self.attached.swap(0, Ordering::Relaxed);
+                    let detach = |bit: u32| !only_attached || attached & (1 << bit) != 0;
                     // Android Emulator's GL client tracks texture and renderbuffer attachments
                     // separately, so detach both types before reusing the framebuffer.
-                    unsafe {
-                        gl.framebuffer_renderbuffer(
-                            glow::DRAW_FRAMEBUFFER,
-                            glow::DEPTH_STENCIL_ATTACHMENT,
-                            glow::RENDERBUFFER,
-                            None,
-                        );
-                        gl.framebuffer_texture_2d(
-                            glow::DRAW_FRAMEBUFFER,
-                            glow::DEPTH_STENCIL_ATTACHMENT,
-                            glow::TEXTURE_2D,
-                            None,
-                            0,
-                        )
-                    };
+                    if detach(DEPTH_STENCIL_BIT) {
+                        unsafe {
+                            gl.framebuffer_renderbuffer(
+                                glow::DRAW_FRAMEBUFFER,
+                                glow::DEPTH_STENCIL_ATTACHMENT,
+                                glow::RENDERBUFFER,
+                                None,
+                            );
+                            gl.framebuffer_texture_2d(
+                                glow::DRAW_FRAMEBUFFER,
+                                glow::DEPTH_STENCIL_ATTACHMENT,
+                                glow::TEXTURE_2D,
+                                None,
+                                0,
+                            )
+                        };
+                    }
                     for i in 0..self.shared.limits.max_color_attachments {
+                        if !detach(i) {
+                            continue;
+                        }
                         let target = glow::COLOR_ATTACHMENT0 + i;
                         unsafe {
                             gl.framebuffer_renderbuffer(
@@ -1338,6 +1351,11 @@ impl super::Queue {
                 depth_slice,
                 sample_count,
             } => {
+                let bit = match attachment.checked_sub(glow::COLOR_ATTACHMENT0) {
+                    Some(slot @ 0..32) => slot,
+                    _ => DEPTH_STENCIL_BIT,
+                };
+                self.attached.fetch_or(1 << bit, Ordering::Relaxed);
                 unsafe {
                     self.set_attachment(
                         gl,
@@ -2179,6 +2197,8 @@ impl crate::Queue for super::Queue {
             }
             #[cfg(not(target_family = "wasm"))]
             let mut repeats = super::gl_repeats::Repeats::new();
+            #[cfg(not(target_family = "wasm"))]
+            let mut run = 0;
             for command in cmd_buf.commands.iter() {
                 #[cfg(not(target_family = "wasm"))]
                 match repeats.left(command) {
@@ -2203,6 +2223,24 @@ impl crate::Queue for super::Queue {
                         }
                         continue;
                     }
+                    super::gl_repeats::Left::TextureOnly => {
+                        if let C::BindTexture {
+                            slot,
+                            texture,
+                            target,
+                            ..
+                        } = *command
+                        {
+                            let _part = super::gl_stats::time(super::gl_stats::Part::CmdState);
+                            unsafe { gl.active_texture(glow::TEXTURE0 + slot) };
+                            unsafe { gl.bind_texture(target, Some(texture)) };
+                        }
+                        continue;
+                    }
+                }
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    run += 1;
                 }
                 #[cfg(not(target_family = "wasm"))]
                 let _step = super::gl_trace::step(|| alloc::format!("queue: {command:?}"));
@@ -2235,6 +2273,15 @@ impl crate::Queue for super::Queue {
                     _ => super::gl_stats::Part::CmdState,
                 });
                 unsafe { self.process(gl, command, &cmd_buf.data_bytes, &cmd_buf.queries) };
+            }
+
+            #[cfg(not(target_family = "wasm"))]
+            {
+                super::gl_stats::count(super::gl_stats::Count::Commands, run);
+                super::gl_stats::count(
+                    super::gl_stats::Count::Skipped,
+                    cmd_buf.commands.len() as u64 - run,
+                );
             }
 
             if draws_now {

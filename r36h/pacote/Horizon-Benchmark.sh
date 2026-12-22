@@ -69,6 +69,25 @@ soltar_memoria() {
   sleep 1
   echo "memória: como o sistema deixa; agora $(memoria_mhz) MHz"
 }
+# Clock da CPU: "solto" usa o primeiro governor que sobe sob demanda que o console tiver.
+CPUFREQ=/sys/devices/system/cpu/cpu0/cpufreq
+clock_cpu() { # preso | solto
+  local g=performance d f
+  if [ "$1" = solto ]; then
+    for d in interactive schedutil ondemand; do
+      grep -qw "$d" "$CPUFREQ/scaling_available_governors" 2>/dev/null && { g=$d; break; }
+    done
+  fi
+  for f in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do
+    echo "$g" | $ESUDO tee "$f" >/dev/null 2>&1
+  done
+  echo "CPU: governor $(cat "$CPUFREQ/scaling_governor" 2>/dev/null) (há: $(cat "$CPUFREQ/scaling_available_governors" 2>/dev/null))"
+}
+temperatura() { echo $(( $(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -n | tail -n1) / 1000 )); }
+esfriar() {
+  local t0; t0=$(date +%s)
+  while [ "$(temperatura)" -gt 65 ] && [ $(( $(date +%s) - t0 )) -lt 180 ]; do sleep 5; done
+}
 # Swap: o jogo precisa de ~900 MB (RAM + zram) e o console tem 1 GB. O dArkOSen liga um zram no
 # boot, mas às vezes ele não está ativo (teste 21: swap 0 e o jogo morreu por falta de memória ao
 # criar um mundo). Sem swap ativo, liga o zram do próprio sistema (zram_autostart.sh) ou um igual.
@@ -105,7 +124,7 @@ export HORIZON_GRAPHICS_API=opengl
 export WINIT_KMS=1
 export HORIZON_ATLAS_MAX=4096
 export HORIZON_SUBMIT_THREAD=1
-export WGPU_KMS_PRESENT=fence-direct:5 WGPU_GLES_SKIP_REPEATS=1
+export WGPU_KMS_PRESENT=fence-direct:5 WGPU_GLES_SKIP_REPEATS=2
 export WGPU_GLES_BUSY_COPY=$(head -n1 "$GAMEDIR/copia.txt" 2>/dev/null | grep -xE "compute|finish" || echo finish)
 export HORIZON_SECTION_STAGING_MIB=1
 export WGPU_GLES_UPLOAD_FINISH=nomap
@@ -113,16 +132,21 @@ export WGPU_GLES_TRACE=0
 export RUST_BACKTRACE=1
 # Medição: FPS e tempos do jogo, e as partes de cada quadro no OpenGL, a cada 10 s no log.
 export HORIZON_FRAME_LOG=10
+export HORIZON_FRAME_LOG_SLOW=40
 export WGPU_GLES_STATS=10
 # Como no jogo: ícones animados da interface parados (teste 19).
 export HORIZON_HUD_ANIMATE=off
 
 # nome | variáveis | argumentos extras | ajustes em game/horizon-graphics.txt (chave:valor,...)
-# Rodada 15 (build 31): o jogo como no Horizon.sh (interface em 3 buffers), com os vértices dos
-# mobs num buffer só e em 3 que se revezam (HORIZON_ENTITY_RING=3).
+# Rodada 19 (build 35), com 3 chunks, na ordem A-B-B-A: como era (5 imagens na fila, o mundo
+# andando pela hora em que o quadro começa) e o relógio da tela com a fila curta. O que importa
+# é a linha "display:" do log: passos irregulares e tempo do início do quadro até a tela.
+T="HORIZON_TERRAIN_LITE=1 HORIZON_TERRAIN_SPLIT=1 HORIZON_TERRAIN_UBO=1 HORIZON_TERRAIN_BRIDGE=48 HORIZON_TERRAIN_MERGE=1 HORIZON_HUD_RING=3 WGPU_GLES_GPU_TIME=10 WGPU_GLES_MEDIUMP_VARYINGS=vs_lite,vs_lite_opaque,vs_lite_cutout,vs_lite_opaque_indexed,vs_lite_cutout_indexed,fs_lite_opaque,fs_lite,fs_lite_translucent HORIZON_ENTITY_RING=3 MEMORIA_786=1"
 CONFIGS=(
-  "mobs-buffer-unico|HORIZON_TERRAIN_LITE=1 HORIZON_TERRAIN_SPLIT=1 HORIZON_TERRAIN_UBO=1 HORIZON_TERRAIN_BRIDGE=48 HORIZON_TERRAIN_MERGE=1 HORIZON_HUD_RING=3 WGPU_GLES_GPU_TIME=10 WGPU_GLES_MEDIUMP_VARYINGS=vs_lite,vs_lite_opaque,vs_lite_cutout,vs_lite_opaque_indexed,vs_lite_cutout_indexed,fs_lite_opaque,fs_lite,fs_lite_translucent MEMORIA_786=1||"
-  "mobs-rodizio|HORIZON_TERRAIN_LITE=1 HORIZON_TERRAIN_SPLIT=1 HORIZON_TERRAIN_UBO=1 HORIZON_TERRAIN_BRIDGE=48 HORIZON_TERRAIN_MERGE=1 HORIZON_HUD_RING=3 WGPU_GLES_GPU_TIME=10 WGPU_GLES_MEDIUMP_VARYINGS=vs_lite,vs_lite_opaque,vs_lite_cutout,vs_lite_opaque_indexed,vs_lite_cutout_indexed,fs_lite_opaque,fs_lite,fs_lite_translucent HORIZON_ENTITY_RING=3 MEMORIA_786=1||"
+  "rd3-fila-antiga-1|$T HORIZON_ARENA_PAGE_MIB=8 WGPU_KMS_PRESENT=fence-direct:5||chunkUpdates:4"
+  "rd3-relogio-tela-1|$T HORIZON_ARENA_PAGE_MIB=8 WGPU_KMS_PRESENT=fence-direct:4 HORIZON_DISPLAY_CLOCK=1||chunkUpdates:4"
+  "rd3-relogio-tela-2|$T HORIZON_ARENA_PAGE_MIB=8 WGPU_KMS_PRESENT=fence-direct:4 HORIZON_DISPLAY_CLOCK=1||chunkUpdates:4"
+  "rd3-fila-antiga-2|$T HORIZON_ARENA_PAGE_MIB=8 WGPU_KMS_PRESENT=fence-direct:5||chunkUpdates:4"
 )
 GFX="$GAMEDIR/game/horizon-graphics.txt"
 OPTS="$GAMEDIR/game/options.txt"
@@ -147,11 +171,19 @@ for C in "${CONFIGS[@]}"; do
     sed -i "s/^${PAR%%:*}:.*/$PAR/" "$GFX"
   done
   case "$NOME" in
-    rd3) EXTRA="$EXTRA --render-distance 3" ;;
+    rd3*) EXTRA="$EXTRA --render-distance 3" ;;
+    rd6*) EXTRA="$EXTRA --render-distance 6" ;;
     *) EXTRA="$EXTRA --render-distance 4" ;;
   esac
   if [[ " $VARS " == *" MEMORIA_786=1 "* ]]; then M=$(travar_memoria); else M=$(soltar_memoria); fi
   echo "$NOME: $M" >> "$OUT/resultado.txt"
+  # Descansa com a CPU solta, para esfriar igual nas duas configurações.
+  clock_cpu solto >/dev/null
+  [ "$N" -gt 1 ] && msg "Esfriando o console antes do teste $N de ${#CONFIGS[@]}..."
+  esfriar
+  case " $VARS " in *" CLOCK=solto "*) M=$(clock_cpu solto) ;; *) M=$(clock_cpu preso) ;; esac
+  echo "$NOME: $M; começou a $(temperatura) °C" >> "$OUT/resultado.txt"
+  echo "segundos cpu_mhz cpu_max_mhz gpu_mhz temp_c" > "$OUT/$NOME-calor.txt"
   msg "Benchmark $N de ${#CONFIGS[@]}: $NOME (uns 5 minutos; SELECT+START interrompe)"
   BEFORE=$(ls "$GAMEDIR/game/benchmarks/" 2>/dev/null)
   # shellcheck disable=SC2086
@@ -171,6 +203,7 @@ for C in "${CONFIGS[@]}"; do
     if [ "$CPU" = "$LAST" ]; then PARADO=$((PARADO + 1)); else PARADO=0; fi
     LAST=$CPU
     MEM_VISTAS="$MEM_VISTAS $(memoria_mhz)"
+    echo "$(( $(date +%s) - T0 )) $(( $(cat $CPUFREQ/scaling_cur_freq) / 1000 )) $(( $(cat $CPUFREQ/scaling_max_freq) / 1000 )) $(( $(cat /sys/class/devfreq/*gpu*/cur_freq | head -n1) / 1000000 )) $(temperatura)" >> "$OUT/$NOME-calor.txt"
     if [ "$PARADO" -ge 10 ]; then R="travou"; kill -9 "$PID"; fi
     if [ $(( $(date +%s) - T0 )) -ge 900 ]; then R="tempo esgotado"; kill -9 "$PID"; fi
   done

@@ -82,6 +82,13 @@ pub(super) struct Loading {
     pub(super) menu: startup_menu::StartupMenu,
     pub(super) error: Option<Box<dyn std::error::Error>>,
 }
+/// `HORIZON_QUICK_START=1`: while the display's own loading screen hides the game's frames, the
+/// start builds and draws nothing only for them.
+fn covered() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("HORIZON_QUICK_START").as_deref() == Ok("1"));
+    *ON && horizon_client::gfx::loading_screen_covers()
+}
 /// How long the handoff waits for the first title frame before building the
 /// world renderer anyway (a hidden window may never be asked to redraw).
 pub(super) const TITLE_FRAME_WAIT: Duration = Duration::from_secs(1);
@@ -91,6 +98,7 @@ impl Loading {
     /// one title frame first, unless a world is waiting to open.
     pub(super) fn ready_for_handoff(&self) -> bool {
         self.title_drawn
+            || covered()
             || self.menu.pending.is_some()
             || self.ui_at.is_none_or(|at| at.elapsed() >= TITLE_FRAME_WAIT)
     }
@@ -246,6 +254,12 @@ impl Loading {
         let Some(window) = self.window.clone() else {
             return;
         };
+        if covered() {
+            // The title with the real artwork would never be seen, and its renderer takes as
+            // long to build as the world's, which is next.
+            self.ui_at = Some(Instant::now());
+            return;
+        }
         let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
         if let Some(renderer) = &mut self.renderer {
             renderer.release_surface();
@@ -306,6 +320,13 @@ impl Loading {
                 w.request_redraw();
             }
             event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+            return;
+        }
+        if self.shown && covered() {
+            // Nobody sees these frames: the cores go to the load.
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(10),
+            ));
             return;
         }
         if let Some(w) = &self.window {

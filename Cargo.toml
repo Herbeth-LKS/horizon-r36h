@@ -1,5 +1,5 @@
 [workspace]
-exclude = ["crates/horizon-telemetry-server", "launcher", "crates/horizon-mod-registry", "third_party/wgpu-hal", "third_party/naga", "third_party/winit", "third_party/libmimalloc-sys", "tools/fixtures/paper-trace-mod"]
+exclude = ["crates/horizon-telemetry-server", "launcher", "crates/horizon-mod-registry", "third_party/wgpu-hal", "third_party/naga", "third_party/winit", "third_party/gilrs-core", "third_party/libmimalloc-sys", "tools/fixtures/paper-trace-mod"]
 members = [
     "crates/horizon-guest-stack",
     "crates/horizon-mod-vocab",
@@ -114,6 +114,8 @@ large_enum_variant = "allow"
 # Metal, and guards Metal hosting_window off the main thread.
 # Drop this and the folder once a wgpu release has these fixes.
 [patch.crates-io]
+# Vibration given up after the driver refuses it (R36H port).
+gilrs-core = { path = "third_party/gilrs-core" }
 wgpu-hal = { path = "third_party/wgpu-hal" }
 # winit 0.30.13 with a KMS backend (R36H port): a DRM screen and evdev input, for devices with no
 # X11 or Wayland (platform_impl/linux/kms). Picked only when neither display is set.

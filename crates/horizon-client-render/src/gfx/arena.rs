@@ -205,6 +205,10 @@ pub struct Arena {
     /// 24 MB back while asking for another 24 MB, zeroed a page of memory at a time.
     keep: bool,
     kept: Option<Page>,
+    /// R36H port, `HORIZON_ARENA_PAGE_MIB`: vertices of each page after the first; pages never
+    /// grow then. Growing copied all of the terrain at once and held it twice: 24, 36, 54 and
+    /// 81 MiB at render distance 6, the console still for 0.4 to 0.8 s each time (teste 43).
+    added_page: Option<u64>,
     /// Tests: GPU-local pages fail as if video memory were full.
     #[cfg(test)]
     video_memory_full: bool,
@@ -224,7 +228,9 @@ impl Arena {
         };
         // Ray tracing's unpack pass reads sections here (`rt::scene`).
         let usage = usage | super::rt::query::arena_input(device);
-        Self::with_usage(device, stride, capacity, usage, PAGE_BYTES)
+        let mut arena = Self::with_usage(device, stride, capacity, usage, PAGE_BYTES);
+        arena.added_page = added_page_bytes().map(|bytes| bytes / stride / GRAIN * GRAIN);
+        arena
     }
     /// Sorted translucent indices; `storage` when compute passes read them.
     pub fn indices(device: &wgpu::Device, capacity: u64, storage: bool) -> Self {
@@ -308,6 +314,7 @@ impl Arena {
             compact_min_free: COMPACT_MIN_FREE,
             keep: keep_pages(),
             kept: None,
+            added_page: None,
             #[cfg(test)]
             video_memory_full: false,
             #[cfg(test)]
@@ -641,7 +648,8 @@ impl Arena {
         if let Some(found) = self.alloc_existing(len) {
             return Some(found);
         }
-        if let Some((index, current)) = self.pages.iter().enumerate().rev().find_map(|(i, p)| {
+        if self.added_page.is_none()
+            && let Some((index, current)) = self.pages.iter().enumerate().rev().find_map(|(i, p)| {
             let p = p.as_ref()?;
             (p.capacity < self.page_limit && self.closing != Some(i as u32))
                 .then_some((i, p.capacity))
@@ -657,7 +665,7 @@ impl Arena {
         let capacity = if self.pages.is_empty() {
             self.initial_capacity
         } else {
-            1 << 20
+            self.added_page.unwrap_or(1 << 20)
         }
         .max(len)
         .min(self.page_limit);
@@ -1176,6 +1184,16 @@ fn keep_pages() -> bool {
     *KEEP.get_or_init(|| std::env::var("HORIZON_ARENA_KEEP").is_ok_and(|v| v == "1"))
 }
 
+/// The size of the section arena's pages after its first (`HORIZON_ARENA_PAGE_MIB`, 1 to 256);
+/// unset, its newest page grows.
+fn added_page_bytes() -> Option<u64> {
+    static BYTES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let mib = std::env::var("HORIZON_ARENA_PAGE_MIB").ok()?.parse::<u64>().ok()?;
+        (1..=256).contains(&mib).then_some(mib << 20)
+    })
+}
+
 pub(super) fn try_create(
     device: &wgpu::Device,
     label: &str,
@@ -1233,6 +1251,30 @@ mod tests {
             assert!(arena.release_kept().is_none());
             queue.submit([encoder.finish()]);
         }
+    }
+
+    /// With pages of a set size, a full arena takes another page and leaves the first as it is.
+    #[test]
+    fn a_full_page_is_joined_by_another_instead_of_growing() {
+        let Some((_, device, queue)) = super::super::test_gpu::optional_device() else {
+            return;
+        };
+        let usage = wgpu::BufferUsages::VERTEX;
+        let mut arena = Arena::with_usage(&device, 4, GRAIN * 4, usage, GRAIN * 256);
+        arena.added_page = Some(GRAIN * 2);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let (first, _) = arena.alloc(&device, &mut encoder, GRAIN * 4).unwrap();
+        let buffer = arena.buffer(first).clone();
+        let (second, start) = arena.alloc(&device, &mut encoder, GRAIN).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(start, 0);
+        assert!(*arena.buffer(first) == buffer);
+        assert_eq!(arena.bytes(), GRAIN * 6 * 4);
+        // A mesh larger than a page of that size gets one it fits in.
+        let (third, _) = arena.alloc(&device, &mut encoder, GRAIN * 5).unwrap();
+        assert_ne!(third, second);
+        assert_eq!(arena.bytes(), GRAIN * 11 * 4);
+        queue.submit([encoder.finish()]);
     }
 
     /// A released page is handed back for freeing `GRAVE_FRAMES` frames later, in order.
