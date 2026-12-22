@@ -1302,13 +1302,15 @@ pub fn import(
     // (and Prism's libraries are a superset of the server bundle's), so the client jar is the
     // server side of exporters and the data generator instead.
     let (server, server_libraries, server_from_client) =
-        match import_server(lock, server_jar, files.prism.is_some())? {
+        // The R36H port: the same for the official launcher, whose players would otherwise have to
+        // find the server jar themselves.
+        match import_server(lock, server_jar, true)? {
             Some(server) => {
                 let (game, libraries) = unpack_server(server, &lock.directory, id)?;
                 (game, libraries, false)
             }
             None => {
-                log("Prism has no server jar: using its client jar for the server side");
+                log("No server jar: using the client jar for the server side");
                 (client.clone(), client_libraries.clone(), true)
             }
         };

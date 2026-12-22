@@ -27,9 +27,9 @@ presentMode:auto
 framePacing:efficient
 workers:2
 overlay:fps
-resolutionScale:50
+resolutionScale:55
 dynamicResolution:false
-targetFps:30
+targetFps:60
 fxaa:false
 taa:false
 upscaling:native

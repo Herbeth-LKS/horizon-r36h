@@ -1,0 +1,6 @@
+# O conversor (horizon-prepare) para o PC de quem instala: Linux estático (musl) e Windows.
+FROM r36h-horizon-build
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 && rm -rf /var/lib/apt/lists/*
+USER dev
+RUN rustup target add x86_64-unknown-linux-musl x86_64-pc-windows-gnu

@@ -1,9 +1,0 @@
-preset:full_performance
-graphicsApi:opengl
-lodDistance:0
-farDetail:reduced
-workers:2
-targetFps:30
-fxaa:false
-batteryMode:true
-textureBudgetMiB:4
