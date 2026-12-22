@@ -207,7 +207,7 @@ pub struct Arena {
     kept: Option<Page>,
     /// R36H port, `HORIZON_ARENA_PAGE_MIB`: vertices of each page after the first; pages never
     /// grow then. Growing copied all of the terrain at once and held it twice: 24, 36, 54 and
-    /// 81 MiB at render distance 6, the console still for 0.4 to 0.8 s each time (teste 43).
+    /// 81 MiB at render distance 6, the console still for 0.4 to 0.8 s each time (test 43).
     added_page: Option<u64>,
     /// Tests: GPU-local pages fail as if video memory were full.
     #[cfg(test)]

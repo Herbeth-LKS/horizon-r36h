@@ -1,2 +1,0 @@
-# Endereço do horizon-server no notebook, na primeira linha sem #. Ex.: 192.168.0.10:25565
-# Deixe sem nenhuma linha para abrir o menu do jogo.

@@ -1,8 +1,8 @@
 #!/bin/bash
-# Cross-compila o Horizon para o R36H (aarch64, dArkOSen) dentro do container.
-# Uso: toolchain/build.sh [argumentos extras do cargo]
-#   padrão: perfil "fast", binário horizon-official
-#   SRC=pasta do código (padrão: horizon/); LOCKED= (vazio) deixa o cargo atualizar o Cargo.lock
+# Cross-compiles Horizon for the R36H (aarch64, dArkOSen) inside the container.
+# Usage: toolchain/build.sh [extra cargo arguments]
+#   default: "fast" profile, horizon-official binary
+#   SRC=code folder (default: horizon/); LOCKED= (empty) lets cargo update Cargo.lock
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE=r36h-horizon-build
@@ -10,9 +10,9 @@ mkdir -p "$ROOT/target" "$ROOT/cargo-cache/registry" "$ROOT/cargo-cache/git"
 
 docker build -q -t "$IMAGE" --build-arg UID="$(id -u)" --build-arg GID="$(id -g)" "$ROOT/toolchain" >/dev/null
 
-# O .git do repositório principal no mesmo caminho: os worktrees (horizon-gbm) apontam para ele
-# e build.rs lê o commit (git rev-parse HEAD).
-# Sem -Zthreads=8 do .cargo/config.toml: num build de release não ajuda e pesa na RAM.
+# The main repository's .git at the same path: worktrees point to it and build.rs reads the
+# commit (git rev-parse HEAD).
+# Without -Zthreads=8 from .cargo/config.toml: it does not help a release build and costs RAM.
 docker run --rm \
   -v "${SRC:-$ROOT/horizon}:/src" \
   -v "$ROOT/horizon/.git:$ROOT/horizon/.git:ro" \

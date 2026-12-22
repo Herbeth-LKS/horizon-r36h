@@ -2171,7 +2171,7 @@ pub struct Renderer {
     entity_buffer: wgpu::Buffer,
     /// R36H (`HORIZON_ENTITY_RING=N`): the entity vertex buffers of the frames before,
     /// `entity_buffer` taking the oldest each frame, so a frame never writes into one the GPU
-    /// may still read: the Mali-G31's driver copied all of it first (teste 41, 704 KiB).
+    /// may still read: the Mali-G31's driver copied all of it first (test 41, 704 KiB).
     entity_spare: Vec<wgpu::Buffer>,
     entity_capacity: u64,
     static_entity_sections: HashMap<[i32; 3], GpuStaticEntitySection>,

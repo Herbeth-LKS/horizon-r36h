@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 mod art;
-use art::{Log, Tela, FAIXAS, H, W};
+use art::{Log, Canvas, BANDS, H, W};
 
 /// Longest time the game's frames stay hidden: past it the screen goes to the game as it is.
 const LIMIT: Duration = Duration::from_secs(180);
@@ -34,7 +34,7 @@ unsafe impl Send for Pixels {}
 
 impl Pixels {
     /// Copies the picture's rows `y0..y1`, centred; a smaller screen crops it.
-    fn copy(&self, t: &Tela, y0: usize, y1: usize) {
+    fn copy(&self, t: &Canvas, y0: usize, y1: usize) {
         let (ox, oy) = (self.width.saturating_sub(W) / 2, self.height.saturating_sub(H) / 2);
         let w = W.min(self.width);
         for y in y0..y1.min(H) {
@@ -100,14 +100,14 @@ pub(super) struct Splash {
 }
 
 /// The parts of the picture that never change.
-pub(super) struct Background(Tela);
+pub(super) struct Background(Canvas);
 
 /// Draws the picture before the first step, for the buffer to hold when it goes on screen.
 pub(super) fn first_picture(pixels: &Pixels) -> Background {
-    let mut base = art::fundo();
-    art::estatico(&mut base);
-    let mut t = Tela { px: base.px.clone() };
-    art::quadro(&mut t, &base, 0.0, 0.0, 0);
+    let mut base = art::background();
+    art::still(&mut base);
+    let mut t = Canvas { px: base.px.clone() };
+    art::frame(&mut t, &base, 0.0, 0.0, 0);
     pixels.copy(&t, 0, pixels.height);
     Background(base)
 }
@@ -169,34 +169,34 @@ impl Splash {
 }
 
 /// Draws 20 frames a second until the menu is ready; returns why it ended.
-fn animate(pixels: &Pixels, base: &Tela, log: PathBuf, stop: &AtomicBool) -> String {
-    let mut log = Log { caminho: log, lido: 0, resto: String::new() };
-    let mut t = Tela { px: base.px.clone() };
+fn animate(pixels: &Pixels, base: &Canvas, log: PathBuf, stop: &AtomicBool) -> String {
+    let mut log = Log { path: log, read: 0, rest: String::new() };
+    let mut t = Canvas { px: base.px.clone() };
     let start = Instant::now();
     let (mut step, mut step_at, mut shown) = (0.0f32, Instant::now(), 0.0f32);
     let mut ready: Option<Instant> = None;
     loop {
         let time = start.elapsed().as_secs_f32();
-        for line in log.linhas() {
-            if ready.is_none() && line.contains(art::PRONTO) {
+        for line in log.lines() {
+            if ready.is_none() && line.contains(art::READY) {
                 (step, ready) = (1.0, Some(Instant::now()));
             }
-            if art::ERROS.iter().any(|e| line.contains(e)) {
+            if art::ERRORS.iter().any(|e| line.contains(e)) {
                 return format!("the game shows an error screen ({time:.1} s)");
             }
-            for &(text, value) in art::MARCOS {
+            for &(text, value) in art::MILESTONES {
                 if value > step && line.contains(text) {
                     (step, step_at) = (value, Instant::now());
                 }
             }
         }
         // Between two steps the bar creeps on, never past the next one.
-        let next = art::MARCOS.iter().map(|m| m.1).find(|&v| v > step).unwrap_or(1.0);
+        let next = art::MILESTONES.iter().map(|m| m.1).find(|&v| v > step).unwrap_or(1.0);
         let creep = (next - step) * 0.85 * (1.0 - (-step_at.elapsed().as_secs_f32() / 10.0).exp());
         let target = if ready.is_some() { 1.0 } else { step + creep };
         shown += (target - shown) * if ready.is_some() { 0.4 } else { 0.12 };
-        art::quadro(&mut t, base, time, shown, art::etapa_de(shown));
-        for &(y0, y1) in &FAIXAS {
+        art::frame(&mut t, base, time, shown, art::step_of(shown));
+        for &(y0, y1) in &BANDS {
             pixels.copy(&t, y0, y1);
         }
         // The bar fills up, then the menu.

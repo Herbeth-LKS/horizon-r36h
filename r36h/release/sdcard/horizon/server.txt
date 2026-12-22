@@ -1,0 +1,2 @@
+# Address of a horizon-server on your network, on the first line without a #. E.g. 192.168.0.10:25565
+# With no such line, the game opens its menu.

@@ -1,4 +1,4 @@
-# O conversor (horizon-prepare) para o PC de quem instala: Linux estático (musl) e Windows.
+# The converter (horizon-prepare) for the player's PC: static Linux (musl) and Windows.
 FROM r36h-horizon-build
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 && rm -rf /var/lib/apt/lists/*

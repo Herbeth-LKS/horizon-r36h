@@ -1,5 +1,5 @@
 #!/bin/bash
-# cargo check/test no container, para o PC. Uso: toolchain/check.sh check -p horizon-client
+# cargo check/test in the container, for the PC. Usage: toolchain/check.sh check -p horizon-client
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 docker run --rm -v "${SRC:-$ROOT/horizon-gbm}:/src" -v "$ROOT/horizon/.git:$ROOT/horizon/.git:ro" \

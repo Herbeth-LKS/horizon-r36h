@@ -130,7 +130,7 @@ struct FrameLog {
 /// What the kernel counts of this thread, read once a frame while `HORIZON_FRAME_LOG_SLOW` is
 /// set: a slow frame's line says whether it ran, waited for a core or waited for something else.
 struct ThreadTimes {
-    /// None where the kernel keeps no such file (the R36H's, as teste 43 showed).
+    /// None where the kernel keeps no such file (the R36H's, as test 43 showed).
     schedstat: Option<std::fs::File>,
     stat: std::fs::File,
     ran_ns: u64,

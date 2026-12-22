@@ -4170,7 +4170,7 @@ pub struct HudRenderer {
     buffer: wgpu::Buffer,
     /// R36H (`HORIZON_HUD_RING=N`): the vertex buffers of the frames before, `buffer` taking the
     /// oldest each frame, so a frame never writes into one the GPU may still read. Rewriting a
-    /// buffer in use made the Mali-G31's driver copy all of it first (teste 40: 2.5 MiB, at
+    /// buffer in use made the Mali-G31's driver copy all of it first (test 40: 2.5 MiB, at
     /// times more than a core of copies, the frames' slowest part).
     spare: Vec<wgpu::Buffer>,
     capacity: u64,
@@ -4638,7 +4638,7 @@ impl HudRenderer {
         };
         self.held.of(texture);
         // R36H (`HORIZON_LOG_ATLAS_PATCHES=1`): each write into the shared atlas made the
-        // Mali-G31's driver copy all of it (64 MiB) while the GPU still read it (teste 41).
+        // Mali-G31's driver copy all of it (64 MiB) while the GPU still read it (test 41).
         static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let log = *LOG.get_or_init(|| std::env::var_os("HORIZON_LOG_ATLAS_PATCHES").is_some());
         let mut written = 0;

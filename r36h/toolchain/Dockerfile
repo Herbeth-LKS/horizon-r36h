@@ -1,5 +1,5 @@
-# Ambiente de cross-compile do Horizon para o R36H com dArkOSen (Debian 13 trixie, glibc 2.41, aarch64).
-# Mesma base do console: o binário liga contra a mesma glibc e as mesmas libasound/libudev.
+# Cross-compile environment of Horizon for the R36H with dArkOSen (Debian 13 trixie, glibc 2.41, aarch64).
+# Same base as the console: the binary links against the same glibc, libasound and libudev.
 FROM debian:trixie
 
 RUN dpkg --add-architecture arm64 \
@@ -19,7 +19,7 @@ ENV PATH=/home/dev/.cargo/bin:$PATH
 RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable \
  && rustup target add aarch64-unknown-linux-gnu
 
-# Linker e pkg-config do alvo
+# Linker and pkg-config of the target
 ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
     CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
     CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++ \
