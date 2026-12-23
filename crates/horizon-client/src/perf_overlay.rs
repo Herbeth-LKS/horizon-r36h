@@ -101,6 +101,13 @@ impl PresentedClock {
     }
 }
 
+/// `HORIZON_FPS_ONLY=1`: the overlay's FPS mode is the number alone, small in the corner, for
+/// screens as small as the R36H's. The mode with the graph keeps every time.
+fn fps_only() -> bool {
+    static ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONLY.get_or_init(|| std::env::var("HORIZON_FPS_ONLY").is_ok_and(|v| v == "1"))
+}
+
 #[derive(Default)]
 pub struct FrameGraph {
     /// Frame, CPU, GPU and wait milliseconds of recent frames, oldest first.
@@ -324,6 +331,23 @@ impl FrameGraph {
             sum_gpu * inv_n,
             sum_wait * inv_n,
         );
+        if mode == Overlay::Fps && fps_only() {
+            let mut fps = StackStr::<16>::new();
+            let _ = write!(fps, "{:.0}", 1000.0 / frame.max(0.001));
+            let x = batch.width - atlas.font.width(fps.as_str()) - 3.0;
+            OVERLAY_GLYPH_SCRATCH.with(|cell| {
+                batch.text_with_scratch(
+                    atlas,
+                    fps.as_str(),
+                    x,
+                    3.0,
+                    rgba(255, 255, 255, 170),
+                    true,
+                    &mut cell.borrow_mut(),
+                );
+            });
+            return;
+        }
         let mut line0 = StackStr::<64>::new();
         match self.dynamic_scale {
             Some(scale) => {

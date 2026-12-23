@@ -42,6 +42,22 @@ The game comes tuned for the console: 3 chunks of render distance, 55% resolutio
 
 Your worlds are in `ports/horizon/game`. Back up that folder from time to time.
 
+## Crafting with the controller
+
+Press **X** for a crafting screen made for controllers, like the old console editions. A crafting table opens it too.
+
+| Button | What it does |
+|---|---|
+| D-pad | choose a recipe (left and right) and its variants (up and down) |
+| A | craft one; hold it to keep crafting |
+| L1 / R1 | change the category |
+| L2 / R2 | special recipes, such as fireworks and dyes |
+| B | go back |
+
+A red border means you are missing materials. The classic inventory is still on **Y**. To turn the new screen off, use *Console Crafting* in the game's controller settings. The buttons follow the Xbox layout, so the letters printed on your console may differ.
+
+This screen was made by [martipops](https://github.com/horizon-rust/horizon/pull/18627) for Horizon.
+
 ## Updating to a new version
 
 From the new release, copy only `ports/Horizon.sh` and `ports/horizon/horizon-official`. Your worlds, settings and converted files keep working, unless the release notes say otherwise.

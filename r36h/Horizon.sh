@@ -209,6 +209,14 @@ protect_graphics() {
 }
 protect_graphics
 
+# Crafting made for a controller, like the old console editions: tabs, a row of recipes and A to
+# craft. X opens it, and so does a crafting table. This is only the starting choice: the game's
+# controller settings (Console Crafting) turn it off for good. 0 starts with the classic screen.
+export HORIZON_CONSOLE_CRAFTING=1
+# The FPS counter is just the number, small in the corner. 0 shows the frame times too. The game's
+# video settings (Overlay) hide it.
+export HORIZON_FPS_ONLY=1
+
 # FPS limit: 60 or 30. 30 runs cooler, uses less battery and is steadier in heavy places.
 FPS=60
 [ -s "$GAMEDIR/game/options.txt" ] && sed -i "s/^maxFps:.*/maxFps:$FPS/" "$GAMEDIR/game/options.txt"

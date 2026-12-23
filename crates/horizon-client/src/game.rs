@@ -10374,7 +10374,7 @@ impl Game<'_> {
                         self.creative_screen.wheel(f64::from(d), &self.pack.names);
                     }
                     if self.screen == Screen::Inventory && d != 0.0 && !bundle {
-                        self.station_scroll(d);
+                        self.legacy_or_station_scroll(d);
                     }
                     if self.screen == Screen::Stats && d != 0.0 {
                         self.stats_scroll(d);

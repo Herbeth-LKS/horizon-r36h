@@ -312,13 +312,18 @@ impl Game<'_> {
     /// visible in a window narrower than `NARROW`: the book covers the menu,
     /// so no slot is hovered or clicked.
     pub(super) fn book_covers_menu(&self, width: f32) -> bool {
+        // Under the controller crafting screen the book isn't shown: it covers nothing.
         (self.mod_book_open() && self.mod_book_overlay(width))
-            || (width < NARROW && self.active_book().is_some_and(|b| self.book_open(b)))
+            || (width < NARROW
+                && self.active_book().is_some_and(|b| self.book_open(b))
+                && !self.legacy_showing())
     }
     /// Whether typed keys go to the search box.
     pub(super) fn recipe_search_focused(&self) -> bool {
-        (self.mod_book_open() || self.active_book().is_some_and(|b| self.book_open(b)))
-            && self.recipe_ui.search.as_ref().is_some_and(|s| s.focused)
+        // The controller crafting screen's search box takes the same keys.
+        self.legacy_typing()
+            || ((self.mod_book_open() || self.active_book().is_some_and(|b| self.book_open(b)))
+                && self.recipe_ui.search.as_ref().is_some_and(|s| s.focused))
     }
     /// `keyChat` focuses the search box.
     pub(super) fn recipe_focus_search(&mut self) {
@@ -331,6 +336,10 @@ impl Game<'_> {
     }
     /// Text typed (or one backspace) into the search box.
     pub(super) fn recipe_text(&mut self, text: Option<&str>, backspace: bool) {
+        if self.legacy_typing() {
+            self.legacy_type(text, backspace, false);
+            return;
+        }
         let Some(search) = self.recipe_ui.search.as_mut() else {
             return;
         };
@@ -342,12 +351,36 @@ impl Game<'_> {
     }
     /// Ctrl+A/C/V/X in the search box.
     pub(super) fn recipe_shortcut(&mut self, shortcut: horizon_client::clipboard::EditShortcut) {
+        if self.legacy_typing() {
+            self.legacy_shortcut(shortcut);
+            return;
+        }
         if let Some(search) = self.recipe_ui.search.as_mut() {
             search.shortcut(shortcut, &mut self.clipboard);
         }
     }
     /// A key press while the search box has focus.
     pub(super) fn recipe_key(&mut self, event: &winit::event::KeyEvent) {
+        use winit::keyboard::{KeyCode, PhysicalKey};
+        if self.legacy_typing() {
+            if let Some(shortcut) = self.edit_shortcut(event) {
+                self.legacy_shortcut(shortcut);
+                return;
+            }
+            let code = match event.physical_key {
+                PhysicalKey::Code(code) => Some(code),
+                _ => None,
+            };
+            let text = event.text.as_deref().filter(|_| self.types_text());
+            match code {
+                Some(KeyCode::Backspace) => self.legacy_type(None, true, false),
+                Some(KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Escape) => {
+                    self.legacy_type(None, false, true)
+                }
+                _ => self.legacy_type(text.map(String::from).as_deref(), false, false),
+            }
+            return;
+        }
         if let Some(shortcut) = self.edit_shortcut(event) {
             self.recipe_shortcut(shortcut);
             return;
@@ -552,6 +585,11 @@ impl Game<'_> {
     /// the server's recipes arrived, or a new session began.
     pub(super) fn forget_book(&mut self) {
         self.recipe_ui.book = None;
+        // What was kept by the old book's entry indices (the crafting screen's tabs) is stale,
+        // even when the new book has as many entries.
+        self.recipe_ui.client_version += 1;
+        // The console builders' templates are made of the same recipes.
+        self.pad.legacy.build.forget_recipes();
         self.recipe_ui.custom = mod_screen::ModRecipeUi::default();
         self.recipe_tables.books = None;
         self.invalidate_mod_book_placement_catalogues();
@@ -836,6 +874,23 @@ impl Game<'_> {
             _ => (ox + 20.0, mid - 49.0),
         }
     }
+    /// The switch to the controller crafting screen, beside the book button where the grid leaves
+    /// room: only with Console Crafting on, over a crafting grid.
+    fn legacy_switch_rect(&self, book: BookType, bx: f32, by: f32) -> Option<[f32; 4]> {
+        // Only for a controller player: with none connected it would open a pad screen.
+        let pad = self.settings.controller.enabled && self.pad.device_or_virtual().is_some();
+        if book != BookType::Crafting || !self.settings.controller.legacy_crafting || !pad {
+            return None;
+        }
+        Some(if self.craft_size == 2 {
+            // Beside the book button, under the 2x2 grid.
+            [bx + 22.0, by, 20.0, 18.0]
+        } else {
+            // Centred under the table's result slot (its 26 px frame at 119,30 of the menu), clear
+            // of the book button and the Inventory label. The book sits at the menu's 5,34.
+            [bx - 5.0 + 122.0, by - 34.0 + 60.0, 20.0, 18.0]
+        })
+    }
     fn tab_pos(&self, xo: f32, yo: f32, index: usize) -> (f32, f32) {
         (xo - 30.0, yo + 3.0 + 27.0 * index as f32)
     }
@@ -866,6 +921,11 @@ impl Game<'_> {
     /// A click while a screen with a recipe book is open; true when the book
     /// used it.
     pub(super) fn recipe_book_click(&mut self, right: bool) -> bool {
+        // Under the controller crafting screen the book isn't shown: it takes no click (the
+        // screen's own clicks on the menu's slots pass through here).
+        if self.legacy_showing() {
+            return false;
+        }
         if self.native_screen_shown() {
             return self.mod_book_click(right);
         }
@@ -886,6 +946,21 @@ impl Game<'_> {
             self.recipe_ui.ghost.clear();
         }
         let (bx, by) = self.book_button_pos(book_type, ox, &batch);
+        // The open book's panel lies over the switch in a small window: a click on it is the
+        // book's.
+        let on_book = self
+            .recipe_book_rect(&batch)
+            .is_some_and(|[x, y, w, h]| inside(cursor, x, y, w, h));
+        if let Some([x, y, w, h]) = self.legacy_switch_rect(book_type, bx, by)
+            && inside(cursor, x, y, w, h)
+            && !right
+            && !on_book
+        {
+            self.legacy_choose(true);
+            self.audio
+                .play("minecraft:ui.button.click", None, 0.25, 1.0);
+            return true;
+        }
         if inside(cursor, bx, by, 20.0, 18.0) {
             let open = !self.book_open(book_type);
             self.level.recipe_book.open[book_type.index()] = open;
@@ -1035,7 +1110,12 @@ impl Game<'_> {
         let Some(book_type) = self.active_book() else {
             return false;
         };
-        if !self.book_open(book_type) || self.spectator() || self.recipe_search_focused() {
+        // Under the controller crafting screen the book isn't shown: it places nothing.
+        if !self.book_open(book_type)
+            || self.spectator()
+            || self.recipe_search_focused()
+            || self.legacy_showing()
+        {
             return false;
         }
         let Some(display) = self.recipe_ui.last_clicked else {
@@ -1175,6 +1255,35 @@ impl Game<'_> {
             let [x, y, w, h] = t.rect;
             inside(self.cursor.input(), x, y, w, h)
         })
+    }
+    /// Brings the crafting book and the recipes the player knows up to date: a number that changes
+    /// whenever either does (`pad/legacy_craft.rs`).
+    pub(super) fn crafting_book_refresh(&mut self) -> u64 {
+        self.ensure_book();
+        self.sync_client_book();
+        let ui = &self.recipe_ui;
+        let entries = ui.book.as_ref().map_or(0, |b| b.entries.len()) as u64;
+        ui.client_version ^ (entries << 40)
+    }
+    /// The crafting book and the recipes the player knows, as last brought up to date.
+    pub(super) fn crafting_book(&self) -> Option<(&Book, &ClientBook)> {
+        let ui = &self.recipe_ui;
+        Some((ui.book.as_ref()?, &ui.client))
+    }
+    /// `LocalPlayer.removeRecipeHighlight`: a recipe the player has now seen loses its
+    /// highlight, and the server hears of it (`ServerboundRecipeBookSeenRecipePacket`).
+    pub(super) fn recipe_seen(&mut self, display: i32) {
+        if self.recipe_ui.client.highlight.remove(&display) && self.remote.is_some() {
+            self.send(
+                horizon_protocol::packets::play::Serverbound::RecipeBookSeenRecipe(
+                    horizon_protocol::packets::recipes::RecipeBookSeenRecipe { recipe: display },
+                ),
+            );
+        }
+    }
+    /// What the crafting book counts as there to craft with: the inventory and the grid.
+    pub(super) fn crafting_stock(&mut self) -> Stacked {
+        self.book_available(BookType::Crafting)
     }
     /// The stock the open menu offers the book's craftable test.
     pub(super) fn pad_recipe_stock(&mut self) -> Stacked {
@@ -1932,6 +2041,41 @@ impl Game<'_> {
         let (bx, by) = self.book_button_pos(book_type, ox, batch);
         let hover = inside(cursor, bx, by, 20.0, 18.0);
         draw_book_button(batch, &self.gui.atlas, bx, by, hover);
+        if let Some([x, y, w, h]) = self.legacy_switch_rect(book_type, bx, by) {
+            // The switch to the controller crafting screen: the book button's own frame (its edges,
+            // and one blank texel of its face stretched over the book), with a table on it.
+            let name = sprite(if inside(cursor, x, y, w, h) {
+                "button_highlighted"
+            } else {
+                "button"
+            });
+            if let Some(r) = self.gui.atlas.sprites.get(&name).copied() {
+                const EDGE: f32 = 2.0;
+                let (sw, sh) = (r.w as f32, r.h as f32);
+                let parts = [
+                    ([0.0, 0.0, sw, EDGE], [x, y, w, EDGE]),
+                    ([0.0, sh - EDGE, sw, EDGE], [x, y + h - EDGE, w, EDGE]),
+                    (
+                        [0.0, EDGE, EDGE, sh - 2.0 * EDGE],
+                        [x, y + EDGE, EDGE, h - 2.0 * EDGE],
+                    ),
+                    (
+                        [sw - EDGE, EDGE, EDGE, sh - 2.0 * EDGE],
+                        [x + w - EDGE, y + EDGE, EDGE, h - 2.0 * EDGE],
+                    ),
+                    (
+                        [EDGE, EDGE, 1.0, 1.0],
+                        [x + EDGE, y + EDGE, w - 2.0 * EDGE, h - 2.0 * EDGE],
+                    ),
+                ];
+                for (from, [dx, dy, dw, dh]) in parts {
+                    batch.rect_uv(dx, dy, dw, dh, sub_rect(r, from), u32::MAX);
+                }
+            }
+            let table = ItemStack::new("minecraft:crafting_table", 1);
+            self.draw_item_model(batch, &table, x + 2.0, y + 1.0);
+            horizon_client::widgets::target([x, y, w, h]);
+        }
         self.draw_ghost(batch, book_type);
         let tooltip = if self.book_open(book_type) {
             self.refresh_book_view(book_type);
@@ -2215,7 +2359,7 @@ impl Game<'_> {
     }
     /// Paints recipe book calls; returns the first tooltip set (vanilla keeps
     /// the first one a frame asks for).
-    fn paint_book(
+    pub(super) fn paint_book(
         &mut self,
         batch: &mut HudBatch,
         calls: &[Drawn],
@@ -2226,9 +2370,20 @@ impl Game<'_> {
             let atlas = &self.gui.atlas;
             match &d.call {
                 Call::Blit {
-                    x, y, w, h, u, v, ..
+                    texture,
+                    x,
+                    y,
+                    w,
+                    h,
+                    u,
+                    v,
+                    ..
                 } => {
-                    if let Some(r) = atlas.sprites.get("gui/recipe_book").copied() {
+                    // `textures/gui/recipe_book.png` is the atlas's `gui/recipe_book`.
+                    let name = texture
+                        .trim_start_matches("textures/")
+                        .trim_end_matches(".png");
+                    if let Some(r) = atlas.sprites.get(name).copied() {
                         let (w, h) = (*w as f32, *h as f32);
                         batch.rect_uv(
                             *x as f32,

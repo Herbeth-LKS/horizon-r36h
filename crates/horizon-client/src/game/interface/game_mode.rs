@@ -132,6 +132,8 @@ impl Game<'_> {
             && !self.mount_active()
             && self.craft_size != 3
             && !self.prompt_open()
+            // Console Crafting is open in creative on purpose (`legacy_open_crafting`).
+            && !self.legacy_showing()
     }
 
     pub(in crate::game) fn spectator(&self) -> bool {

@@ -93,7 +93,8 @@ impl Game<'_> {
                 }
                 Some(state)
             }
-            Screen::Inventory if self.recipe_search_focused() => {
+            // The controller crafting screen's search isn't an edit box: the hidden book's isn't it.
+            Screen::Inventory if self.recipe_search_focused() && !self.legacy_typing() => {
                 Some(visit_box(self.recipe_ui.search.as_mut()?, edited))
             }
             Screen::Inventory if self.station_typing() => {

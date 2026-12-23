@@ -63,16 +63,29 @@ impl Store for PadStore {
     }
     fn is_default(&self) -> bool {
         with_seat(horizon_hooks::seat(), |seat| {
-            seat.saving == PadSettings::default()
+            seat.saving == PadSettings::default() && !console_crafting()
         })
     }
+}
+
+/// `HORIZON_CONSOLE_CRAFTING=1`: Console Crafting is on until the player's file says otherwise,
+/// for consoles with nothing but a controller (the R36H).
+fn console_crafting() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HORIZON_CONSOLE_CRAFTING").is_ok_and(|v| v == "1"))
 }
 
 /// The settings of the player whose turn it is, from the lines the stores loaded since the last
 /// call: the defaults when the player has no file.
 pub fn loaded() -> PadSettings {
     let read = with_seat(horizon_hooks::seat(), |seat| seat.read.take());
-    let settings = read.map_or_else(PadSettings::default, |text| PadSettings::parse(&text));
+    let chosen = read
+        .as_deref()
+        .is_some_and(|text| text.lines().any(|l| l.starts_with("legacyCrafting:")));
+    let mut settings = read.map_or_else(PadSettings::default, |text| PadSettings::parse(&text));
+    if !chosen && console_crafting() {
+        settings.set_legacy_crafting(true);
+    }
     keep(&settings);
     settings
 }

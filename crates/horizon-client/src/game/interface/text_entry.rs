@@ -104,6 +104,12 @@ impl Game<'_> {
             if key != Some(KeyCode::Enter) {
                 self.mod_browser_text(text, backspace);
             }
+        } else if self.legacy_typing() {
+            let enter = key == Some(KeyCode::Enter);
+            self.legacy_type(text, backspace, enter);
+            if enter {
+                self.pad.menu.osk = None;
+            }
         } else if self.recipe_search_focused() {
             if key != Some(KeyCode::Enter) {
                 self.recipe_text(text, backspace);
